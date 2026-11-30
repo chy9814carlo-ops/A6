@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"/>
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>A6</title>
+  <link rel="stylesheet" href="/static/style.css"/>
+</head>
+<body>
+
+<header class="top-bar">
+  <h1>A6</h1>
+  <button id="health-btn" class="btn-sm btn-outline">Check Dify</button>
+</header>
+
+<main class="main-layout">
+  <!-- Left: upload + progress/results -->
+  <div class="panel primary-panel">
+
+    <!-- Upload form (hidden after submit) -->
+    <section id="upload-section">
+      <h2>Upload Documents</h2>
+      <form id="upload-form" enctype="multipart/form-data">
+
+        <div class="drop-zone-row">
+          <div class="drop-zone" data-field="report_document" data-required="true" data-multiple="false">
+            <label class="drop-label" for="file-report">Report Document *</label>
+            <p class="hint">The main operational report (required). Drag &amp; drop or click to browse.</p>
+            <div class="chosen"></div>
+            <input id="file-report" type="file" name="report_document" accept=".docx"/>
+          </div>
+        </div>
+
+        <div class="drop-zone-row">
+          <div class="drop-zone" data-field="report_proposal" data-required="false" data-multiple="false">
+            <label class="drop-label" for="file-proposal">Proposal</label>
+            <p class="hint">Signed agreement or proposal (optional). Drag &amp; drop or click.</p>
+            <div class="chosen"></div>
+            <input id="file-proposal" type="file" name="report_proposal" accept=".docx"/>
+          </div>
+        </div>
+
+        <div class="drop-zone-row">
+          <div class="drop-zone" data-field="supporting_doc" data-required="false" data-multiple="false">
+            <label class="drop-label" for="file-supporting">Supporting Document</label>
+            <p class="hint">Supporting schedule or evidence document (optional). Drag &amp; drop or click.</p>
+            <div class="chosen"></div>
+            <input id="file-supporting" type="file" name="supporting_doc" accept=".docx"/>
+          </div>
+        </div>
+
+        <div class="drop-zone-row">
+          <div class="drop-zone" data-field="report_history" data-required="false" data-multiple="true">
+            <label class="drop-label" for="file-history">Report History <span class="opt-tag">optional</span></label>
+            <p class="hint">Earlier operational reports. May select several, or leave this empty to run without history.</p>
+            <div class="chosen"></div>
+            <input id="file-history" type="file" name="report_history" multiple accept=".docx"/>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <label for="select-mode">Output Format</label>
+          <select id="select-mode" name="output_mode">
+            <option value="json" selected>JSON</option>
+            <option value="human">Human-readable</option>
+          </select>
+        </div>
+
+        <button type="submit" class="btn btn-primary" id="submit-btn">Submit Analysis</button>
+      </form>
+    </section>
+
+    <!-- Progress (shown during run) -->
+    <section id="progress-section" class="hidden">
+      <h2>Progress</h2>
+      <div class="status-bar">
+        <span id="phase-badge" class="badge badge-blue">Pending</span>
+        <span id="elapsed-text" class="elapsed">&hellip; s</span>
+        <button id="stop-btn" class="btn-sm btn-outline hidden">Stop</button>
+      </div>
+      <pre id="status-text" class="status-text">&nbsp;</pre>
+      <ul id="files-summary" class="file-list"></ul>
+    </section>
+
+    <!-- Results (shown when complete / failed) -->
+    <section id="result-section" class="hidden">
+      <h2>Results</h2>
+      <div id="result-content" class="result-body"></div>
+      <div class="actions-row">
+        <button class="btn btn-primary" id="new-run-btn">New Analysis</button>
+        <button class="btn btn-sm btn-outline" id="download-all-btn">Download Full Response</button>
+      </div>
+    </section>
+
+  </div>
+
+  <!-- Right: recent runs -->
+  <aside class="panel side-panel">
+    <h2>Recent Runs</h2>
+    <ul id="runs-list"></ul>
+    <a href="#" class="btn btn-sm btn-outline" id="refresh-runs">Refresh</a>
+  </aside>
+
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
