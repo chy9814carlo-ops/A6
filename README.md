@@ -22,7 +22,9 @@ cd A6\UI
 .\.venv\Scripts\ui
 
 # Option 2 — directly with uvicorn
-.\.venv\Scripts\python.exe -m uvicorn src.ui.app:app --host 127.0.0.1 --port 8000
+cd C:\Users\User1\Desktop\project\A6\UI
+.\.venv\Scripts\python.exe -m uvicorn ui.app:app --app-dir src --host 127.0.0.1 --port 8000
+
 ```
 
 Open <http://127.0.0.1:8000> in your browser.
@@ -69,3 +71,4 @@ After each submission, artifacts are saved in `runs/<run_id>/`:
 | `output_meta.json` | How parsing was attempted |
 | `result.json` | Compact result summary |
 | `status.json` | Run metadata (status, files, timestamps) |
+
