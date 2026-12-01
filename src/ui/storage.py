@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 import time
+import uuid
 from pathlib import Path
 
 
@@ -31,6 +33,9 @@ class RunStorage:
 
     # -- public API --
 
+    def new_run_id(self) -> str:
+        return f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
+
     def create_run(self, run_id: str) -> str:
         """Create a run directory and index entry.  Returns *run_id*."""
         self._run_dir(run_id).mkdir(parents=True, exist_ok=True)
@@ -39,6 +44,7 @@ class RunStorage:
             "run_id": run_id,
             "created_at": time.time(),
             "status": "pending",
+            "source": "workflow",
             "elapsed_ms": 0,
             "files": [],
             "output_mode": None,
@@ -98,10 +104,32 @@ class RunStorage:
             json.dumps(meta, indent=2, ensure_ascii=False),
         )
 
+    def save_final(self, run_id: str, final: dict) -> None:
+        (self._run_dir(run_id) / "final.json").write_text(
+            json.dumps(final, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
     def save_result(self, run_id: str, result: dict) -> None:
         (self._run_dir(run_id) / "result.json").write_text(
             json.dumps(result, indent=2, ensure_ascii=False),
         )
+
+    def delete_run(self, run_id: str) -> bool:
+        idx = self._index()
+        kept = [e for e in idx if e.get("run_id") != run_id]
+        if len(kept) == len(idx):
+            return False
+        self._save_index(kept)
+        shutil.rmtree(self._run_dir(run_id), ignore_errors=True)
+        return True
+
+    def clear(self) -> int:
+        idx = self._index()
+        for entry in idx:
+            shutil.rmtree(self._run_dir(entry.get("run_id", "")), ignore_errors=True)
+        self._save_index([])
+        return len(idx)
 
     def get_artifact_path(self, run_id: str, name: str) -> Path | None:
         p = self._run_dir(run_id) / name

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import threading
 import time
-from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+from ui import documents
 from ui.config import BASE_URL, API_KEY, DIFY_USER, TIMEOUT_SEC
 from ui.dify import DifyClient
 from ui.parsing import extract_output
@@ -22,19 +22,13 @@ class JobManager:
 
     def submit(
         self,
-        files: List[Tuple[bytes, str]],  # [(content_bytes, filename), ...]
-        roles: List[str],                # "report"|"proposal"|"supporting"|"history"
+        run_id: str,
+        files: List[Tuple[bytes, str]],
+        roles: List[str],
         output_mode: str = "json",
     ) -> str:
-        """Start a background Dify run; returns *run_id* immediately."""
-        import uuid
-
-        run_id = f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
-        self.storage.create_run(run_id)
-        self.storage.update(
-            run_id, status="pending", output_mode=output_mode
-        )
-
+        """Start a background Dify run for an already-created *run_id*."""
+        self.storage.update(run_id, status="pending", output_mode=output_mode)
         t = threading.Thread(
             target=self._worker,
             args=(run_id, files, roles, output_mode),
@@ -44,33 +38,27 @@ class JobManager:
         return run_id
 
     def poll(self, run_id: str) -> Dict[str, Any]:
-        """Return the latest index entry for *run_id*."""
         info = self.storage.get(run_id)
         if not info:
             return {}
         out = dict(info)
-        # attach elapsed based on creation time
         ct = out.get("created_at", 0)
         if ct:
             out["elapsed_sec"] = round(time.time() - ct, 1)
         return out
 
     def cancel(self, run_id: str) -> None:
-        """Mark a pending / uploading run as cancelled.
-        Cannot abort a running Dify workflow that is mid-request."""
         status = self.poll(run_id).get("status")
-        if status in ("pending", "uploading"):
+        if status in ("pending", "uploading", "running"):
             self.storage.update(run_id, status="cancelled")
 
     def active_count(self) -> int:
-        """Runs currently executing (not pending/cancelled)."""
-        active_statuses = {"running", "uploading", "parsing"}
-        count = 0
-        for entry in self.storage.list_runs():
-            s = entry.get("status", "")
-            if s in active_statuses:
-                count += 1
-        return count
+        active_statuses = {"pending", "running", "uploading", "parsing"}
+        return sum(
+            1
+            for entry in self.storage.list_runs()
+            if entry.get("status") in active_statuses
+        )
 
     # -- worker thread --
 
@@ -83,8 +71,9 @@ class JobManager:
     ) -> None:
         try:
             self.storage.update(run_id, status="uploading")
+            if self.storage.get(run_id).get("status") == "cancelled":
+                return
 
-            # Group by role → dict of role_name → [(bytes, filename), ...]
             by_role: Dict[str, List[Tuple[bytes, str]]] = {}
             for i, (bts, fn) in enumerate(files):
                 if i < len(roles):
@@ -98,46 +87,65 @@ class JobManager:
                 output_mode=output_mode,
             )
 
+            if self.storage.get(run_id).get("status") == "cancelled":
+                self.storage.save_response(run_id, body)
+                self.storage.update(
+                    run_id,
+                    detail="Cancelled; the workflow finished in the background.",
+                )
+                return
+
             self.storage.update(run_id, status="parsing")
 
             final, raw_text, meta = extract_output(body)
-
-            # Persist every artifact  
             self.storage.save_response(run_id, body)
             if raw_text is not None:
                 self.storage.save_output(run_id, raw_text)
             self.storage.save_meta(run_id, meta)
 
-            # Build a compact result summary
+            finding_count = 0
             if final is not None:
+                self.storage.save_final(run_id, final)
+                findings = [
+                    item for item in (final.get("findings") or []) if isinstance(item, dict)
+                ]
+                finding_count = len(findings)
+                errors = sum(1 for f in findings if f.get("severity") == "error")
+                warnings = sum(1 for f in findings if f.get("severity") == "warning")
                 result: Dict[str, Any] = {
                     "parsed": True,
                     "output_type": type(final).__name__,
-                    "findings": len(final.get("findings", [])),
+                    "findings": len(findings),
+                    "errors": errors,
+                    "warnings": warnings,
                     "overall": final.get("overall", {}),
                 }
                 cov = final.get("coverage") or {}
                 if cov:
                     result["not_verified"] = cov.get("not_verified", [])
             else:
+                errors = warnings = 0
                 result = {
                     "parsed": False,
                     "parse_error": meta.get("error", ""),
                 }
 
             self.storage.save_result(run_id, result)
-            n_findings = result.get("findings", 0)
+
+            run_dir = self.storage.base / run_id
+            docs = documents.list_documents(run_dir)
             self.storage.update(
                 run_id,
                 status="completed",
-                detail=f"parsed OK · {n_findings} findings",
+                finding_count=finding_count,
+                error_count=errors,
+                warning_count=warnings,
+                doc_count=len(docs),
+                files=[d.get("filename") for d in docs],
+                detail=f"parsed OK — {result.get('findings', 0)} findings",
             )
 
         except Exception as exc:
             err_str = f"{type(exc).__name__}: {str(exc)[:800]}"
             self.storage.save_response(run_id, {"error": err_str})
-            self.storage.update(
-                run_id,
-                status="failed",
-                detail=err_str,
-            )
+            self.storage.update(run_id, status="failed", detail=err_str)

@@ -1,74 +1,164 @@
-# A6(ollama) — Document Upload Portal
+# A6(ollama) — Document Review Portal
 
-A small FastAPI web portal for submitting `.docx` documents to the local Dify
-workflow **A6(ollama)**, watching the run live, and viewing results.
+FastAPI portal for submitting `.docx` documents to the local **A6(ollama)** Dify
+workflow, then reviewing findings page by page with section highlighting.
 
-## Prerequisites
+## Features
 
-- Python 3.15+ (the project's `.venv` was created by `uv`)
-- A running Dify instance at `http://localhost/v1`
+- Intake rows for Current Report (required), Proposal, Supporting Document and
+  Previous Reports (multiple).
+- Live progress while Dify runs, plus Recent Runs with delete / clear.
+- DOCX → PDF conversion with LibreOffice, so pages are real, fixed pages.
+- PDF.js viewer: page navigation, fit-width/zoom, page thumbnails, lazy rendering.
+- Case-file visual language: paper, ink, one signal red for findings and the
+  examiner stamp; Bahnschrift for the docket, Sitka Text for reading, Consolas
+  for page references.
+- Clicking a finding jumps to its document page and highlights the evidence
+  line/section.
+- ISO 24495 plain-language output in the Summary band, with KPI, milestone and
+  not-verified snapshots.
+- Fallbacks: findings are always shown; if a section cannot be located, the UI
+  displays `Page not located` instead of hiding the finding.
+- Debug import mode: upload a saved `final.json` or full Dify `response.json`
+  with the source documents; the portal creates a completed run without calling
+  Dify, so result rendering and page location can be tested offline.
+- Old runs without stored originals still show their result JSON/output.
+
+## Requirements
+
+- Python 3.15+ (the project `.venv` was created by `uv`)
+- A running Dify instance (`http://localhost/v1`) with the A6(ollama) workflow
+- LibreOffice installed, including the console binary
+  (`soffice.com`). Default path:
+  `C:\Program Files\LibreOffice\program\soffice.com`
 
 ## Install
 
 ```powershell
 cd A6\UI
+.\.venv\Scripts\python.exe -m ensurepip --upgrade
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Or, if you prefer the project metadata:
+
+```powershell
 .\.venv\Scripts\python.exe -m pip install -e .
 ```
 
 ## Run
 
+From `C:\Users\User1\Desktop\project\A6\UI`, the simplest option is:
+
 ```powershell
-# Option 1 — via installed entry-point
-.\.venv\Scripts\ui
-
-# Option 2 — directly with uvicorn
-cd C:\Users\User1\Desktop\project\A6\UI
-.\.venv\Scripts\python.exe -m uvicorn ui.app:app --app-dir src --host 127.0.0.1 --port 8000
-
+.\run.ps1
 ```
 
-Open <http://127.0.0.1:8000> in your browser.
+Or run uvicorn directly:
 
-## Files
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn ui.app:app --app-dir src --host 127.0.0.1 --port 8000
+```
 
-| File | Purpose |
-|---|---|
-| `src/ui/app.py` | FastAPI application & routes |
-| `src/ui/dify.py` | Dify HTTP client (upload + workflow) |
-| `src/ui/jobs.py` | Background worker thread manager |
-| `src/ui/parsing.py` | Output parser (ported from `run_eval_cases.py`) |
-| `src/ui/storage.py` | JSON-based run storage on disk |
-| `templates/index.html` | Main page template |
-| `static/app.js` | Client-side logic (submit → poll → display) |
-| `static/style.css` | Minimal styling, no external deps |
+Open <http://127.0.0.1:8000>. Do **not** open
+`src/ui/templates/index.html` as a file — `/static/style.css` only resolves
+when the page is served by uvicorn.
 
-## .env Variables
+`GET /api/health` reports the static directory, whether `style.css` and `app.js`
+exist, the asset version, the runs directory, and the LibreOffice path. The
+page also uses an mtime cache-buster on `style.css` / `app.js`.
+
+Deep links:
+
+```text
+http://127.0.0.1:8000/?run=<run_id>
+http://127.0.0.1:8000/?run=<run_id>&finding=2
+```
+
+## Configuration (`A6/UI/.env`)
 
 ```env
-DIFY_BASE_URL=http://localhost/v1    # Dify base URL
-DIFY_API_KEY=app-xxx                # API key for the A6 workflow
-DIFY_USER=a6-portal                # User label sent with every call
-UI_HOST=127.0.0.1                   # Bind address (localhost only)
-UI_PORT=8000                        # Port number
-MAX_FILE_SIZE_MB=15                 # Per-file limit (must be ≤ Dify server limit)
+DIFY_BASE_URL=http://localhost/v1
+DIFY_API_KEY=app-xxx
+DIFY_USER=a6-portal
+UI_HOST=127.0.0.1
+UI_PORT=8000
+MAX_FILE_SIZE_MB=15
+SOFFICE_PATH=C:\Program Files\LibreOffice\program\soffice.com
 ```
 
-## How It Works
+## How it works
 
-1. **Upload** — Pick `.docx` files for the report, proposal, supporting doc, and optional history reports. Choose JSON or Human-readable output.
-2. **Submit** — The portal uploads each file to Dify `/files/upload`, then runs the workflow in blocking mode. You get back a `run_id` immediately.
-3. **Monitor** — The page polls `/api/runs/{run_id}` every 2 seconds, showing status badges and elapsed time as the run progresses.
-4. **Result** — When Dify finishes, the portal parses the output using the same fallback chain from `run_eval_cases.py` (JSON → fenced code block → substring), displays findings, and saves all artifacts to disk under `runs/<run_id>/`.
+1. Uploads are saved under the run directory before Dify is called.
+2. Dify runs the workflow in blocking mode; the browser polls run status.
+3. On completion, the portal parses `outputs.text` (JSON → fenced → substring)
+   and stores `final.json`, `response.json`, `output.txt`, `result.json`.
+4. When a document is first opened, LibreOffice converts its DOCX to PDF
+   (`--headless --convert-to pdf`) and the PDF is cached.
+5. PyMuPDF searches the PDF text for each finding's `subject`, `found` value and
+   evidence section, producing a page plus a normalized highlight rectangle.
+6. PDF.js renders the page; the evidence rectangle is drawn as an overlay.
+   If no match is found, the finding stays in the list and the UI shows the
+   mapped-but-unlocated state.
 
-## Run Storage
+Import mode skips steps 2–3: the uploaded result is saved as `final.json`,
+counts are computed, and the run is marked `source: "import"`. PDF conversion
+and page location still run on first view.
 
-After each submission, artifacts are saved in `runs/<run_id>/`:
+## API
 
-| Artifact | Content |
-|---|---|
-| `response.json` | Full Dify response body |
-| `output.txt` | Raw text output (if any) |
-| `output_meta.json` | How parsing was attempted |
-| `result.json` | Compact result summary |
-| `status.json` | Run metadata (status, files, timestamps) |
+| Method | Path | Purpose |
+|---|---|---|
+| `POST` | `/api/runs` | Upload documents and start a run |
+| `POST` | `/api/runs/import` | Import `final.json` / `response.json` with documents (debug, no Dify call) |
+| `GET` | `/api/runs/{id}` | Run status, final JSON, documents |
+| `GET` | `/api/runs/{id}/documents` | Stored document list |
+| `GET` | `/api/runs/{id}/documents/{role}/original` | Download original DOCX |
+| `GET` | `/api/runs/{id}/documents/{role}/pdf` | Cached PDF (converts on demand) |
+| `GET` | `/api/runs/{id}/documents/{role}/prep` | Page count, finding locations, headings |
+| `POST` | `/api/runs/{id}/cancel` | Cancel a pending/running run |
+| `DELETE` | `/api/runs/{id}` | Delete one run and its files |
+| `DELETE` | `/api/history` | Delete all runs |
+| `GET` | `/api/history` | Recent runs |
+| `GET` | `/api/health` | Dify connectivity |
+| `GET` | `/api/runs/{id}/download?artifact=...` | Download response/output/result |
 
+Document roles: `report_final`, `supporting_doc`, `proposal`, `history`.
+
+## Storage layout
+
+```text
+runs/
+  _runs.json
+  <run_id>/
+    final.json
+    response.json
+    output.txt
+    output_meta.json
+    result.json
+    documents.json
+    documents/
+      report_final/
+        original.docx
+        document.pdf
+        prep.json
+      supporting_doc/
+        ...
+      proposal/
+        ...
+      history/
+        001.docx
+        001.pdf
+        001.prep.json
+```
+
+## Notes and limits
+
+- The A6 workflow currently returns `page: null` with
+  `page_status: "unavailable_plugin_only"`. Page numbers are therefore
+  **inferred** from the PDF text and labelled as such in the UI.
+- LibreOffice pagination can differ slightly from Microsoft Word (font
+  substitution). The generated PDF is the source of truth for the viewer.
+- Scanned/image-only supporting documents have little text; event-record
+  findings may show `Page not located` rather than a precise highlight.
+- PDF.js is vendored under `src/ui/static/vendor/pdfjs/`; no CDN is used.

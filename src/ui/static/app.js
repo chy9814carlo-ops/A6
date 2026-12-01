@@ -1,417 +1,1269 @@
-/* ── Helpers ─────────────────────────────────────────── */
-const $ = s => document.querySelector(s);
+import * as pdfjsLib from './vendor/pdfjs/pdf.min.mjs';
 
-let pollTimer = null;
-let curRunId  = null;
-let elapsedT0 = 0;
+pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+  './vendor/pdfjs/pdf.worker.min.mjs',
+  import.meta.url,
+).href;
 
-/* Files held per workflow field.  The native <input> is kept in sync but
-   FormData is built from this store so drag/drop and click-pick behave
-   identically. */
-const FILES = {
-    report_document: [],
-    report_proposal: [],
-    supporting_doc:  [],
-    report_history:  [],
+const PDF_OPTIONS = {
+  cMapUrl: '/static/vendor/pdfjs/cmaps/',
+  cMapPacked: true,
+  standardFontDataUrl: '/static/vendor/pdfjs/standard_fonts/',
+  wasmUrl: '/static/vendor/pdfjs/wasm/',
+  iccUrl: '/static/vendor/pdfjs/iccs/',
 };
 
-const DOCX_RE = /\.docx$/i;
+const $ = (s, root = document) => root.querySelector(s);
+const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 
-/* ═══════════════════════════════════════════════════════
-   1. Drop zones
-   ═══════════════════════════════════════════════════════ */
+const FILES = {
+  report_document: [],
+  report_proposal: [],
+  supporting_doc: [],
+  report_history: [],
+  result_file: [],
+};
 
-document.querySelectorAll('.drop-zone').forEach(zone => {
-    const field = zone.dataset.field;
-    const input = zone.querySelector('input[type="file"]');
-    const multiple = zone.dataset.multiple === 'true';
+const DOC_FIELDS = ['report_document', 'report_proposal', 'supporting_doc', 'report_history'];
 
-    // Click anywhere on the zone (except the input itself) opens the picker.
-    zone.addEventListener('click', ev => {
-        if (ev.target === input) return;
-        input.click();
-    });
+const state = {
+  runId: null,
+  mode: 'workflow',
+  run: null,
+  final: null,
+  findings: [],
+  documents: [],
+  selected: null,
+  filter: 'all',
+  activeDoc: null,
+  preps: {},
+  prepPromises: {},
+  pdfs: {},
+  pdfDoc: null,
+  pdfKey: null,
+  page: 1,
+  pages: 0,
+  renderTask: null,
+  zoom: 'fit',
+  highlight: null,
+  runs: [],
+  polling: null,
+  elapsedT0: 0,
+  thumbsVisible: window.innerWidth >= 1200,
+  thumbObserver: null,
+};
 
-    input.addEventListener('change', () => {
-        setFiles(field, [...input.files], zone, multiple);
-    });
+const DOC_LABELS = {
+  report_final: 'Current report',
+  supporting_doc: 'Supporting document',
+  proposal: 'Proposal',
+  history: 'Previous report',
+};
 
-    zone.addEventListener('dragover', ev => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        zone.classList.add('drag-over');
-    });
+const ROLE_BY_FILE = {
+  report_final: 'report_final',
+  report: 'report_final',
+  current_report: 'report_final',
+  supporting_doc: 'supporting_doc',
+  supporting: 'supporting_doc',
+  proposal: 'proposal',
+  report_proposal: 'proposal',
+  history: 'history',
+  report_history: 'history',
+};
 
-    zone.addEventListener('dragleave', ev => {
-        ev.preventDefault();
-        if (!zone.contains(ev.relatedTarget)) {
-            zone.classList.remove('drag-over');
-        }
-    });
+/* ══════════════════════════════════════════════════════════
+   Helpers
+   ══════════════════════════════════════════════════════════ */
 
-    zone.addEventListener('drop', ev => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        zone.classList.remove('drag-over');
-
-        const dropped = [...(ev.dataTransfer?.files || [])];
-        setFiles(field, dropped, zone, multiple);
-    });
-});
-
-function setFiles(field, files, zone, multiple) {
-    const accepted = files.filter(f => DOCX_RE.test(f.name));
-    if (accepted.length !== files.length) {
-        alert('Only .docx files are accepted.');
-    }
-
-    let chosen = accepted;
-    if (!multiple) {
-        chosen = accepted.slice(0, 1);
-        if (accepted.length > 1) {
-            alert('This field accepts one file; using the first .docx.');
-        }
-    }
-
-    FILES[field] = chosen;
-
-    // Keep the native input in sync (used for form reset / accessibility).
-    try {
-        const dt = new DataTransfer();
-        chosen.forEach(f => dt.items.add(f));
-        const input = zone.querySelector('input[type="file"]');
-        input.files = dt.files;
-    } catch (_) { /* DataTransfer unavailable — FormData still uses FILES */ }
-
-    renderZone(zone);
+function esc(value) {
+  const div = document.createElement('div');
+  div.textContent = String(value ?? '');
+  return div.innerHTML;
 }
 
-function renderZone(zone) {
-    const field = zone.dataset.field;
-    const files = FILES[field] || [];
-    const chosen = zone.querySelector('.chosen');
-
-    zone.classList.toggle('has-files', files.length > 0);
-    chosen.innerHTML = '';
-    files.forEach(f => {
-        const row = document.createElement('div');
-        row.className = 'file-item';
-        row.textContent = f.name;
-        chosen.appendChild(row);
-    });
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/* ═══════════════════════════════════════════════════════
-   2. Submit  →  POST /api/runs  →  poll
-   ═══════════════════════════════════════════════════════ */
+function fmtSec(seconds) {
+  seconds = Math.max(0, Number(seconds) || 0);
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
+  return `${Math.floor(seconds / 3600)}h ${Math.floor((seconds % 3600) / 60)}m`;
+}
 
-$('#upload-form').addEventListener('submit', async ev => {
+function fmtDateTime(epochSeconds) {
+  if (!epochSeconds) return '';
+  const d = new Date(epochSeconds * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString(undefined, {
+    day: '2-digit', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit',
+  });
+}
+
+function roleFromFile(file) {
+  const key = String(file || '').trim().toLowerCase();
+  if (ROLE_BY_FILE[key]) return ROLE_BY_FILE[key];
+  const match = Object.keys(ROLE_BY_FILE).find((prefix) => key.startsWith(prefix));
+  return match ? ROLE_BY_FILE[match] : key;
+}
+
+function docKey(role, index = 1) {
+  return `${role}:${index}`;
+}
+
+function docForRole(role) {
+  return state.documents.find((d) => d.role === role) || null;
+}
+
+function findingByIndex(index) {
+  return state.findings.find((f) => f._index === index) || null;
+}
+
+function statusText(status) {
+  const value = String(status || 'unknown').toLowerCase();
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+function showView(name) {
+  $('#upload-view').classList.toggle('hidden', name !== 'upload');
+  $('#progress-view').classList.toggle('hidden', name !== 'progress');
+  $('#result-view').classList.toggle('hidden', name !== 'result');
+}
+
+function showViewerStatus(message, sticky = false) {
+  const el = $('#viewer-status');
+  el.textContent = message || '';
+  el.classList.toggle('hidden', !message);
+  if (message && !sticky) {
+    clearTimeout(showViewerStatus._timer);
+    showViewerStatus._timer = setTimeout(() => el.classList.add('hidden'), 5000);
+  }
+}
+
+/* ══════════════════════════════════════════════════════════
+   Upload cards
+   ══════════════════════════════════════════════════════════ */
+
+$$('.doc-card').forEach((card) => {
+  const field = card.dataset.field;
+  const input = $('input[type="file"]', card);
+  const multiple = card.dataset.multiple === 'true';
+
+  card.addEventListener('click', (ev) => {
+    if (ev.target.closest('.doc-remove')) return;
+    input.click();
+  });
+
+  card.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      input.click();
+    }
+  });
+
+  input.addEventListener('change', () => setFiles(field, [...input.files], multiple));
+
+  card.addEventListener('dragover', (ev) => {
     ev.preventDefault();
+    card.classList.add('drag-over');
+  });
 
-    if (!FILES.report_document.length) {
-        alert('Please add the Report Document.');
-        return;
-    }
+  card.addEventListener('dragleave', (ev) => {
+    ev.preventDefault();
+    if (!card.contains(ev.relatedTarget)) card.classList.remove('drag-over');
+  });
 
-    const fd = new FormData();
-    for (const [field, files] of Object.entries(FILES)) {
-        files.forEach(f => fd.append(field, f, f.name));
-    }
-    fd.append('output_mode', $('#select-mode').value);
+  card.addEventListener('drop', (ev) => {
+    ev.preventDefault();
+    card.classList.remove('drag-over');
+    setFiles(field, [...(ev.dataTransfer?.files || [])], multiple);
+  });
 
-    try {
-        const resp = await fetch('/api/runs', {method: 'POST', body: fd});
-        if (!resp.ok) {
-            throw new Error(`HTTP ${resp.status}: ${(await resp.text()).slice(0, 400)}`);
-        }
-        const data = await resp.json();
-        curRunId  = data.run_id;
-        elapsedT0 = Date.now();
+  $('.doc-remove', card).addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    FILES[field] = [];
+    input.value = '';
+    renderCard(field);
+  });
 
-        $('#files-summary').innerHTML = Object.entries(FILES)
-            .filter(([, files]) => files.length)
-            .flatMap(([, files]) => files.map(f =>
-                `<li>${esc(f.name)}</li>`))
-            .join('');
-
-        showSection('progress');
-        poll();
-        pollTimer = setInterval(poll, 2000);
-    } catch (err) {
-        alert('Submit failed: ' + err.message);
-    }
+  renderCard(field);
 });
 
-/* ═══════════════════════════════════════════════════════
-   3. Poll loop
-   ═══════════════════════════════════════════════════════ */
+function setFiles(field, files, multiple) {
+  const isResult = field === 'result_file';
+  const pattern = isResult ? /\.json$/i : /\.docx$/i;
+  const message = isResult
+    ? 'Only .json files are accepted for the workflow result.'
+    : 'Only .docx files are accepted.';
 
-async function poll() {
-    if (!curRunId) return;
+  const accepted = files.filter((f) => pattern.test(f.name));
+  if (accepted.length !== files.length) alert(message);
+  const chosen = multiple ? accepted : accepted.slice(0, 1);
+  FILES[field] = chosen;
+
+  const card = $(`.doc-card[data-field="${field}"]`);
+  const input = $('input[type="file"]', card);
+  try {
+    const dt = new DataTransfer();
+    chosen.forEach((f) => dt.items.add(f));
+    input.files = dt.files;
+  } catch (_) { /* FormData is built from FILES */ }
+
+  renderCard(field);
+}
+
+function renderCard(field) {
+  const card = $(`.doc-card[data-field="${field}"]`);
+  if (!card) return;
+  const files = FILES[field] || [];
+  const fileEl = $('.doc-file', card);
+  const remove = $('.doc-remove', card);
+  card.classList.toggle('has-files', files.length > 0);
+
+  if (!files.length) {
+    fileEl.textContent = card.dataset.placeholder || 'Drop .docx or choose a file';
+    remove.classList.add('hidden');
+    return;
+  }
+
+  remove.classList.remove('hidden');
+  if (files.length === 1) {
+    fileEl.textContent = `${files[0].name} · ${fmtBytes(files[0].size)}`;
+    fileEl.title = files[0].name;
+  } else {
+    const size = files.reduce((sum, f) => sum + f.size, 0);
+    fileEl.textContent = `${files.length} files · ${fmtBytes(size)}`;
+    fileEl.title = files.map((f) => f.name).join('\n');
+  }
+}
+
+function setMode(mode) {
+  state.mode = mode;
+  const isImport = mode === 'import';
+
+  $('#mode-workflow').classList.toggle('is-active', !isImport);
+  $('#mode-import').classList.toggle('is-active', isImport);
+  $('#mode-workflow').setAttribute('aria-selected', String(!isImport));
+  $('#mode-import').setAttribute('aria-selected', String(isImport));
+
+  $('#import-row').classList.toggle('hidden', !isImport);
+  $('#output-wrap').classList.toggle('hidden', isImport);
+  $('#submit-btn').textContent = isImport ? 'Import result →' : 'Submit for review →';
+  $('#intake-description').textContent = isImport
+    ? 'Load a saved final.json or Dify response.json with the documents you want to inspect. Dify will not run.'
+    : 'One current report is required. Proposal, previous reports and supporting documents help the review.';
+
+  const flag = $('#report-flag');
+  flag.textContent = isImport ? 'Optional' : 'Required';
+  flag.classList.toggle('optional-flag', isImport);
+
+  const reportCard = $('.doc-card[data-field="report_document"]');
+  if (reportCard) reportCard.classList.toggle('intake-current', !isImport);
+}
+
+$('#mode-workflow').addEventListener('click', () => setMode('workflow'));
+$('#mode-import').addEventListener('click', () => setMode('import'));
+
+$('#upload-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+
+  if (state.mode === 'workflow' && !FILES.report_document.length) {
+    alert('Please add the Current Report.');
+    return;
+  }
+
+  const hasMatch = (field, re) => (FILES[field] || []).some((f) => re.test(f.name));
+  const warnings = [];
+  if (hasMatch('report_history', /support|evidence|photo/i)) {
+    warnings.push('Previous reports contains a file that looks like a supporting document.');
+  }
+  if (hasMatch('supporting_doc', /operational report|previous|history/i)) {
+    warnings.push('Supporting document contains a file that looks like an operational report.');
+  }
+  if (hasMatch('report_document', /support|evidence|proposal|agreement/i)) {
+    warnings.push('Current report contains a file that looks like a supporting document or proposal.');
+  }
+  if (warnings.length && !confirm(`${warnings.join('\n')}\n\nSubmit anyway?`)) {
+    return;
+  }
+
+  if (state.mode === 'import') {
+    if (!FILES.result_file.length) {
+      alert('Please add final.json or response.json.');
+      return;
+    }
+    const fd = new FormData();
+    DOC_FIELDS.forEach((field) => {
+      (FILES[field] || []).forEach((f) => fd.append(field, f, f.name));
+    });
+    const resultFile = FILES.result_file[0];
+    fd.append('result_file', resultFile, resultFile.name);
+
     try {
-        const resp = await fetch(`/api/runs/${curRunId}`);
-        if (!resp.ok) {
-            if (resp.status === 404) stopPoll();
-            return;
-        }
-        const data = await resp.json();
-        renderProgress(data);
+      const resp = await fetch('/api/runs/import', {method: 'POST', body: fd});
+      if (!resp.ok) throw new Error(await resp.text());
+      const data = await resp.json();
+      state.runId = data.run_id;
+      await openRun(data.run_id);
+      loadRuns();
+    } catch (err) {
+      alert(`Import failed: ${err.message}`);
+    }
+    return;
+  }
 
-        const st = (data.status || '').toLowerCase();
-        if (['completed', 'failed', 'cancelled'].includes(st)) {
-            stopPoll();
-            renderResults(data);
-        }
-    } catch (_) { /* keep polling on transient network errors */ }
+  const fd = new FormData();
+  DOC_FIELDS.forEach((field) => {
+    (FILES[field] || []).forEach((f) => fd.append(field, f, f.name));
+  });
+  fd.append('output_mode', $('#output-mode').value);
+
+  try {
+    const resp = await fetch('/api/runs', {method: 'POST', body: fd});
+    if (!resp.ok) throw new Error(await resp.text());
+    const data = await resp.json();
+    state.runId = data.run_id;
+    state.elapsedT0 = Date.now();
+    $('#files-summary').innerHTML = DOC_FIELDS
+      .flatMap((field) => FILES[field])
+      .map((f) => `<li>${esc(f.name)}</li>`)
+      .join('');
+    showView('progress');
+    startPolling();
+    loadRuns();
+  } catch (err) {
+    alert(`Submit failed: ${err.message}`);
+  }
+});
+
+/* ══════════════════════════════════════════════════════════
+   Progress / polling
+   ══════════════════════════════════════════════════════════ */
+
+function startPolling() {
+  stopPolling();
+  pollRun();
+  state.polling = setInterval(pollRun, 2000);
 }
 
-function stopPoll() {
-    clearInterval(pollTimer);
-    pollTimer = null;
+function stopPolling() {
+  clearInterval(state.polling);
+  state.polling = null;
 }
 
-/* ═══════════════════════════════════════════════════════
-   4. Progress panel
-   ═══════════════════════════════════════════════════════ */
+async function pollRun() {
+  if (!state.runId) return;
+  try {
+    const resp = await fetch(`/api/runs/${state.runId}`);
+    if (!resp.ok) {
+      if (resp.status === 404) stopPolling();
+      return;
+    }
+    const data = await resp.json();
+    state.run = data;
+    renderProgress(data);
+    if (['completed', 'failed', 'cancelled'].includes(data.status)) {
+      stopPolling();
+      openRun(state.runId);
+    }
+  } catch (_) { /* keep polling */ }
+}
 
 function renderProgress(data) {
-    const st = (data.status || '').toLowerCase();
-    const badgeClass = {
-        pending:   'badge-blue',
-        uploading: 'badge-blue',
-        running:   'badge-yellow',
-        parsing:   'badge-blue',
-        completed: 'badge-green',
-        failed:    'badge-red',
-        cancelled: 'badge-red',
-    }[st] || 'badge-blue';
+  const st = String(data.status || 'pending').toLowerCase();
+  const badge = $('#phase-badge');
+  badge.textContent = statusText(st);
+  badge.className = `phase phase-${st}`;
 
-    $('#phase-badge').textContent = st.charAt(0).toUpperCase() + st.slice(1);
-    $('#phase-badge').className   = 'badge ' + badgeClass;
-
-    const elapsed = data.elapsed_sec ?? (Date.now() - elapsedT0) / 1000;
-    $('#elapsed-text').textContent = '~' + fmtSec(elapsed);
-    $('#status-text').textContent  = data.hint || '';
-
-    $('#stop-btn').classList.toggle(
-        'hidden',
-        !['pending', 'uploading', 'running'].includes(st),
-    );
+  const elapsed = data.elapsed_sec ?? (Date.now() - state.elapsedT0) / 1000;
+  $('#elapsed-text').textContent = fmtSec(elapsed);
+  $('#status-text').textContent = data.hint || '';
+  $('#stop-btn').classList.toggle('hidden', !['pending', 'uploading', 'running', 'parsing'].includes(st));
 }
-
-/* ═══════════════════════════════════════════════════════
-   5. Results panel
-   ═══════════════════════════════════════════════════════ */
-
-function renderResults(data) {
-    const st = (data.status || '').toLowerCase();
-
-    if (st === 'completed') {
-        $('#result-content').innerHTML = renderCompleted(data);
-        fillRawResponse();
-    } else if (st === 'failed') {
-        $('#result-content').innerHTML =
-            '<span class="badge badge-red">Failed</span>' +
-            `<p style="margin-top:.6rem">${esc(data.detail || 'Run failed — check the log for details.')}</p>`;
-    } else {
-        $('#result-content').innerHTML =
-            '<span class="badge badge-yellow">Cancelled</span>' +
-            '<p style="margin-top:.6rem">This run was cancelled.</p>';
-    }
-
-    showSection('result');
-}
-
-function renderCompleted(data) {
-    const res  = data.result || {};
-    const body = data._workflow || {};
-    let h = '';
-
-    if (body.status === 'succeeded') {
-        h += '<span class="badge badge-green">Completed</span>';
-    } else if (body.status === 'partial-succeeded') {
-        h += '<span class="badge badge-yellow">Partial</span>';
-    } else {
-        h += `<span class="badge badge-red">${esc(body.status || 'unknown')}</span>`;
-    }
-    if (body.elapsed_time != null) {
-        h += ` <small style="color:#9ca3af">(${fmtSec(body.elapsed_time)})</small>`;
-    }
-
-    h += `<p style="margin-top:.8rem">Findings: <strong>${res.findings || 0}</strong></p>`;
-
-    if (res.overall && Object.keys(res.overall).length) {
-        h += '<div class="flex-center" style="margin:.6rem 0">';
-        for (const [k, v] of Object.entries(res.overall)) {
-            h += `<span><code>${esc(k)}</code> → <strong>${esc(String(v))}</strong></span>`;
-        }
-        h += '</div>';
-    }
-
-    if (res.not_verified?.length) {
-        h += '<details class="toggle-details">';
-        h += `<summary>Not Verified (${res.not_verified.length})</summary><ul>`;
-        h += res.not_verified.map(v => `<li>${esc(String(v))}</li>`).join('');
-        h += '</ul></details>';
-    }
-
-    h += '<details class="toggle-details">';
-    h += '<summary>Full Response (response.json)</summary>';
-    h += '<pre><code id="raw-response">Loading…</code></pre></details>';
-
-    return h;
-}
-
-async function fillRawResponse() {
-    const el = $('#raw-response');
-    if (!el || !curRunId) return;
-    try {
-        const resp = await fetch(`/api/runs/${curRunId}/download?artifact=response.json`);
-        if (!resp.ok) { el.textContent = '(response.json not available)'; return; }
-        const obj = await resp.json();
-        el.textContent = JSON.stringify(obj, null, 2);
-    } catch (_) {
-        el.textContent = '(could not load response.json)';
-    }
-}
-
-/* ═══════════════════════════════════════════════════════
-   6. Sidebar
-   ═══════════════════════════════════════════════════════ */
-
-async function loadRuns() {
-    try {
-        const resp = await fetch('/api/history?limit=30');
-        if (!resp.ok) return;
-        const data = await resp.json();
-        const list = $('#runs-list');
-
-        if (!data.runs?.length) {
-            list.innerHTML = '<li style="padding:.5rem;color:#9ca3af">No runs yet.</li>';
-            return;
-        }
-
-        list.innerHTML = data.runs.map(r => {
-            const d = new Date((r.created_at || 0) * 1000);
-            const ts   = isNaN(d.getTime()) ? '–' : d.toLocaleTimeString();
-            const date = isNaN(d.getTime()) ? '' : d.toLocaleDateString();
-            return `<li><a href="#" class="run-link" data-run="${esc(r.run_id || '')}" title="${date} ${ts}">` +
-                   `<span class="badge badge-${rbadge((r.status || '').toLowerCase())}">${esc(r.status || '?')}</span> ` +
-                   `<span>${date} ${ts}</span></a></li>`;
-        }).join('');
-    } catch (_) {
-        $('#runs-list').innerHTML = '<li style="padding:.5rem;color:#b91c1c">Load error.</li>';
-    }
-}
-
-$('#runs-list').addEventListener('click', ev => {
-    const link = ev.target.closest('.run-link');
-    if (!link) return;
-    ev.preventDefault();
-    if (link.dataset.run) loadAndShowRun(link.dataset.run);
-});
-
-async function loadAndShowRun(runId) {
-    try {
-        const resp = await fetch(`/api/runs/${runId}`);
-        if (!resp.ok) return;
-        const data = await resp.json();
-        curRunId = runId;
-
-        const st = (data.status || '').toLowerCase();
-        if (['completed', 'failed', 'cancelled'].includes(st)) {
-            renderResults(data);
-        } else {
-            showSection('progress');
-            stopPoll();
-            poll();
-            pollTimer = setInterval(poll, 2000);
-        }
-    } catch (_) { /* ignore */ }
-}
-
-function rbadge(st) {
-    return {
-        pending: 'blue', uploading: 'blue', running: 'yellow', parsing: 'blue',
-        completed: 'green', failed: 'red', cancelled: 'red',
-    }[st] || 'blue';
-}
-
-/* ═══════════════════════════════════════════════════════
-   7. Navigation & buttons
-   ═══════════════════════════════════════════════════════ */
-
-function showSection(name) {
-    $('#upload-section').classList.toggle('hidden', name !== 'upload');
-    $('#progress-section').classList.toggle('hidden', name !== 'progress');
-    $('#result-section').classList.toggle('hidden', name !== 'result');
-}
-
-function resetForm() {
-    curRunId = null;
-    stopPoll();
-
-    for (const key of Object.keys(FILES)) FILES[key] = [];
-    document.querySelectorAll('.drop-zone').forEach(renderZone);
-    $('#upload-form').reset();
-    $('#files-summary').innerHTML = '';
-    $('#result-content').innerHTML = '';
-
-    showSection('upload');
-    loadRuns();
-}
-
-$('#new-run-btn').addEventListener('click', resetForm);
-
-$('#download-all-btn').addEventListener('click', () => {
-    if (!curRunId) return;
-    window.location.href = `/api/runs/${curRunId}/download?artifact=response.json`;
-});
 
 $('#stop-btn').addEventListener('click', async () => {
-    if (!curRunId) return;
-    try {
-        await fetch(`/api/runs/${curRunId}/cancel`, {method: 'POST'});
-    } catch (_) { /* ignore */ }
-    stopPoll();
+  if (!state.runId) return;
+  await fetch(`/api/runs/${state.runId}/cancel`, {method: 'POST'}).catch(() => {});
+  stopPolling();
 });
+
+$('#progress-back').addEventListener('click', () => {
+  stopPolling();
+  showView('upload');
+  loadRuns();
+});
+
+/* ══════════════════════════════════════════════════════════
+   Run history
+   ══════════════════════════════════════════════════════════ */
+
+async function loadRuns() {
+  try {
+    const resp = await fetch('/api/history?limit=40');
+    if (!resp.ok) return;
+    const data = await resp.json();
+    state.runs = data.runs || [];
+    renderRuns();
+  } catch (_) { /* ignore */ }
+}
+
+function renderRuns() {
+  renderRunsInto($('#runs-list'));
+  renderRunsInto($('#drawer-runs-list'));
+}
+
+function renderRunsInto(list) {
+  if (!list) return;
+  if (!state.runs.length) {
+    list.innerHTML = '<li class="empty-state">No runs yet.</li>';
+    return;
+  }
+  list.innerHTML = state.runs.map((r) => {
+    const active = r.run_id === state.runId ? ' is-active' : '';
+    const findings = Number(r.finding_count || 0) || 0;
+    const docs = Number(r.doc_count ?? 0) || 0;
+    const status = String(r.status || 'unknown').toLowerCase();
+    const imported = r.source === 'import';
+    const statusLabel = imported ? 'Imported' : statusText(status);
+    const statusClass = imported ? 'status-completed' : `status-${status}`;
+    const d = new Date((r.created_at || 0) * 1000);
+    const date = Number.isNaN(d.getTime())
+      ? '—'
+      : d.toLocaleDateString(undefined, {day: '2-digit', month: 'short', year: 'numeric'});
+    const time = Number.isNaN(d.getTime())
+      ? ''
+      : d.toLocaleTimeString(undefined, {hour: '2-digit', minute: '2-digit'});
+    return `<li class="run-item${active}" data-run="${esc(r.run_id)}">
+      <button type="button" class="run-open" data-run="${esc(r.run_id)}">
+        <span class="run-date mono">${esc(date)}, ${esc(time)}</span>
+        <span class="run-line">
+          <span class="run-status ${esc(statusClass)}">${esc(statusLabel)}</span>
+          <span class="run-count">${findings} finding${findings === 1 ? '' : 's'}</span>
+        </span>
+        <span class="run-meta">${docs} document${docs === 1 ? '' : 's'}</span>
+      </button>
+      <button type="button" class="run-delete" data-delete="${esc(r.run_id)}" title="Delete run">×</button>
+    </li>`;
+  }).join('');
+}
+
+document.addEventListener('click', (ev) => {
+  const open = ev.target.closest('.run-open');
+  if (open && open.dataset.run) {
+    openRun(open.dataset.run);
+    return;
+  }
+  const del = ev.target.closest('.run-delete');
+  if (del && del.dataset.delete) {
+    deleteRun(del.dataset.delete);
+  }
+});
+
+async function deleteRun(runId) {
+  if (!confirm(`Delete run ${runId} and all its stored documents?`)) return;
+  const resp = await fetch(`/api/runs/${runId}`, {method: 'DELETE'});
+  if (!resp.ok) { alert(await resp.text()); return; }
+  if (state.runId === runId) resetToUpload();
+  await loadRuns();
+}
+
+async function clearRuns() {
+  if (!confirm('Delete all runs and all stored documents?')) return;
+  const resp = await fetch('/api/history', {method: 'DELETE'});
+  if (!resp.ok) { alert(await resp.text()); return; }
+  resetToUpload();
+  await loadRuns();
+}
+
+$('#refresh-runs').addEventListener('click', loadRuns);
+$('#clear-runs').addEventListener('click', clearRuns);
+$('#drawer-clear-runs').addEventListener('click', clearRuns);
+$('#runs-toggle').addEventListener('click', openDrawer);
+$('#drawer-close').addEventListener('click', closeDrawer);
+$('#drawer-backdrop').addEventListener('click', closeDrawer);
+
+function openDrawer() {
+  $('#runs-drawer').classList.remove('hidden');
+}
+function closeDrawer() {
+  $('#runs-drawer').classList.add('hidden');
+}
+
+/* ══════════════════════════════════════════════════════════
+   Open run / result rendering
+   ══════════════════════════════════════════════════════════ */
+
+async function openRun(runId, findingIndex = null) {
+  state.runId = runId;
+  closeDrawer();
+
+  const resp = await fetch(`/api/runs/${runId}`);
+  if (!resp.ok) { alert(await resp.text()); return; }
+  const data = await resp.json();
+  state.run = data;
+  state.final = data.final || null;
+  state.documents = data.documents || [];
+  state.findings = (state.final?.findings || [])
+    .filter((f) => f && typeof f === 'object')
+    .map((f, i) => ({...f, _index: i}));
+  state.preps = {};
+  state.prepPromises = {};
+  state.pdfs = {};
+  state.pdfDoc = null;
+  state.pdfKey = null;
+  state.page = 1;
+  state.pages = 0;
+  state.selected = null;
+  state.highlight = null;
+  state.activeDoc = null;
+
+  renderRuns();
+
+  if (['pending', 'uploading', 'running', 'parsing'].includes(data.status)) {
+    state.elapsedT0 = Date.now() - (Number(data.elapsed_sec) || 0) * 1000;
+    showView('progress');
+    renderProgress(data);
+    startPolling();
+    return;
+  }
+
+  showView('result');
+  renderResultHeader(data);
+  renderSummary(data);
+  renderDocTabs();
+  renderFindings();
+  prefetchFindingPreps();
+  updateThumbsVisibility();
+
+  if (state.findings.length) {
+    const wanted = findingIndex == null ? null : Number(findingIndex);
+    const first = (wanted != null && findingByIndex(wanted)) ||
+      state.findings.find((f) => f.severity === 'error') || state.findings[0];
+    selectFinding(first._index);
+  } else {
+    $('#finding-detail').innerHTML = '<div class="empty-state">No findings in this run.</div>';
+    if (state.documents.length) {
+      const doc = state.documents[0];
+      openDocument(doc.role, doc.index || 1, 1);
+    } else {
+      showViewerStatus('No stored documents for this run.', true);
+    }
+  }
+}
+
+function renderResultHeader(data) {
+  const when = fmtDateTime(data.created_at);
+  const run = state.final?.report_id || data.run_id;
+  $('#case-kicker').textContent = data.source === 'import'
+    ? 'Imported workflow result (debug)'
+    : 'Operational report review';
+  $('#result-title').innerHTML =
+    `<span class="case-id">${esc(run)}</span>` +
+    `<span class="case-when">${esc(when)}</span>`;
+
+  const overall = state.final?.overall || {};
+  const verdict = overall.report_status || data.status || 'Unknown';
+  const lower = String(verdict).toLowerCase();
+  const stampClass = (lower.includes('pass') || lower === 'completed')
+    ? 'pass'
+    : (lower.includes('fail') || lower.includes('reject') ? 'fail' : 'hold');
+
+  const meta = [];
+  if (overall.disbursement_recommendation) {
+    meta.push(`<span>${esc(overall.disbursement_recommendation)}</span>`);
+  }
+  meta.push(`<span>${state.findings.length} finding${state.findings.length === 1 ? '' : 's'}</span>`);
+  if (state.documents.length) {
+    meta.push(`<span>${state.documents.length} document${state.documents.length === 1 ? '' : 's'}</span>`);
+  }
+
+  $('#overall-badges').innerHTML =
+    `<div class="case-meta">${meta.join('')}</div>` +
+    `<span class="examiner-stamp ${stampClass}">${esc(verdict)}</span>`;
+}
+
+function renderSummary(data) {
+  const final = state.final;
+  const iso = final?.data?.iso_output?.value || final?.iso_output?.value || '';
+  const preview = String(
+    iso || (final?.summary_lines || [])[0] || (final ? '' : 'No ISO summary in this output.'),
+  ).replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
+  $('#summary-preview').textContent = preview.slice(0, 180);
+
+  if (iso) {
+    $('#iso-output').innerHTML = renderMarkdown(iso);
+  } else if (final) {
+    const lines = (final.summary_lines || []).map((l) => `<li>${esc(l)}</li>`).join('');
+    $('#iso-output').innerHTML = lines
+      ? `<ul class="plain-list">${lines}</ul>`
+      : '<p class="muted">No ISO summary in this output.</p>';
+  } else {
+    $('#iso-output').innerHTML = '<p class="muted">Loading raw output…</p>';
+    fetch(`/api/runs/${state.runId}/download?artifact=output.txt`)
+      .then((r) => (r.ok ? r.text() : ''))
+      .then((text) => {
+        $('#iso-output').innerHTML = text
+          ? `<pre class="raw-output">${esc(text)}</pre>`
+          : '<p class="muted">No readable output was stored for this run.</p>';
+      })
+      .catch(() => {});
+  }
+
+  const kpis = final?.kpi_results || [];
+  $('#kpi-summary').innerHTML = kpis.length
+    ? `<table class="cover-table"><tbody>${kpis.map((k) => `<tr>
+        <td><span class="mono">${esc(k.kpi_id)}</span> ${esc(k.label || '')}</td>
+        <td class="num">${esc(k.target ?? '–')} → ${esc(k.actual ?? '–')}</td>
+        <td>${esc(k.achievement || '')}</td>
+      </tr>`).join('')}</tbody></table>`
+    : '<p class="muted">No KPI data.</p>';
+
+  const milestones = final?.milestone_results || [];
+  $('#milestone-summary').innerHTML = milestones.length
+    ? `<table class="cover-table"><tbody>${milestones.map((m) => `<tr>
+        <td class="mono">#${esc(m.milestone_no)}</td>
+        <td>${esc(m.activity || '')}</td>
+        <td>${esc(m.result || m.status || '')}</td>
+      </tr>`).join('')}</tbody></table>`
+    : '<p class="muted">No milestone data.</p>';
+
+  const nv = final?.coverage?.not_verified || [];
+  $('#not-verified').innerHTML = nv.length
+    ? `<ul class="plain-list">${nv.map((v) => `<li>${esc(v)}</li>`).join('')}</ul>`
+    : '<p class="muted">None.</p>';
+
+  if (!final && data.status === 'failed') {
+    $('#iso-output').innerHTML = `<p class="muted">${esc(data.detail || 'The run failed before a result was produced.')}</p>`;
+  }
+}
+
+function renderMarkdown(md) {
+  const lines = String(md || '').split(/\r?\n/);
+  let html = '';
+  let inList = false;
+  const closeList = () => { if (inList) { html += '</ul>'; inList = false; } };
+  const inline = (text) =>
+    esc(text)
+      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/`([^`]+)`/g, '<code>$1</code>');
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) { closeList(); continue; }
+    if (/^-{3,}$/.test(line)) { closeList(); html += '<hr>'; continue; }
+    if (line.startsWith('- ')) {
+      if (!inList) { html += '<ul>'; inList = true; }
+      html += `<li>${inline(line.slice(2))}</li>`;
+      continue;
+    }
+    closeList();
+    if (/^\*\*.+\*\*$/.test(line)) {
+      html += `<h4>${inline(line.slice(2, -2))}</h4>`;
+      continue;
+    }
+    html += `<p>${inline(line)}</p>`;
+  }
+  closeList();
+  return html;
+}
+
+/* ══════════════════════════════════════════════════════════
+   Findings
+   ══════════════════════════════════════════════════════════ */
+
+function renderFindings() {
+  const list = $('#findings-list');
+  if (!list) return;
+  const visible = state.findings.filter((f) =>
+    state.filter === 'all' ? true : f.severity === state.filter,
+  );
+
+  if (!visible.length) {
+    list.innerHTML = '<li class="empty-state">No findings for this filter.</li>';
+    return;
+  }
+
+  const groups = new Map();
+  for (const f of visible) {
+    const role = roleFromFile((f.evidence || [])[0]?.file) || 'other';
+    if (!groups.has(role)) groups.set(role, []);
+    groups.get(role).push(f);
+  }
+
+  const order = ['report_final', 'supporting_doc', 'proposal', 'history', 'other'];
+  let html = '';
+  let seq = 0;
+  for (const role of order) {
+    const items = groups.get(role);
+    if (!items?.length) continue;
+    html += `<li class="finding-group">${esc(DOC_LABELS[role] || 'Other')}</li>`;
+    for (const f of items) {
+      const loc = locationFor(f);
+      const page = loc?.page
+        ? (loc.status === 'approximate' ? `p. ${loc.page} approx` : `p. ${loc.page}`)
+        : 'not located';
+      const active = state.selected === f._index ? ' is-active' : '';
+      const sev = `sev-${esc(f.severity || 'warning')}`;
+      const sevLabel = f.severity === 'error' ? 'Error' : 'Warning';
+      html += `<li>
+        <button type="button" class="finding-item ${sev}${active}" data-finding="${f._index}">
+          <span class="finding-no mono">${String(++seq).padStart(2, '0')}</span>
+          <span class="finding-main">
+            <span class="finding-top">
+              <span class="finding-check">${esc(f.check || '—')}</span>
+              <span class="finding-sev">${esc(sevLabel)}</span>
+            </span>
+            <span class="finding-msg">${esc(f.message || '')}</span>
+            <span class="finding-page mono">${esc(page)}</span>
+          </span>
+        </button>
+      </li>`;
+    }
+  }
+  list.innerHTML = html;
+}
+
+$('#findings-list').addEventListener('click', (ev) => {
+  const btn = ev.target.closest('.finding-item');
+  if (btn) selectFinding(Number(btn.dataset.finding));
+});
+
+$('#finding-filter').addEventListener('change', () => {
+  state.filter = $('#finding-filter').value;
+  renderFindings();
+});
+
+function locationFor(finding) {
+  if (!finding) return null;
+  const key = prepKeyForFinding(finding);
+  if (!key) return null;
+  const prep = state.preps[key];
+  return (prep?.findings || []).find((x) => x.finding_index === finding._index) || null;
+}
+
+function prepKeyForFinding(finding) {
+  const ev = (finding.evidence || [])[0];
+  const role = roleFromFile(ev?.file);
+  const doc = docForRole(role);
+  return doc ? docKey(role, doc.index || 1) : null;
+}
+
+function prefetchFindingPreps() {
+  const seen = new Set();
+  for (const finding of state.findings) {
+    const role = roleFromFile((finding.evidence || [])[0]?.file);
+    if (!role || seen.has(role)) continue;
+    const doc = docForRole(role);
+    if (!doc) continue;
+    seen.add(role);
+    ensurePrep(role, doc.index || 1);
+  }
+}
+
+async function ensurePrep(role, index = 1) {
+  const key = docKey(role, index);
+  if (state.preps[key] && !state.preps[key].error) return state.preps[key];
+  if (state.prepPromises[key]) return state.prepPromises[key];
+
+  state.prepPromises[key] = (async () => {
+    try {
+      const resp = await fetch(`/api/runs/${state.runId}/documents/${role}/prep?index=${index}`);
+      if (!resp.ok) throw new Error((await resp.text()).slice(0, 300));
+      state.preps[key] = await resp.json();
+    } catch (err) {
+      state.preps[key] = {role, index, pages: 0, findings: [], headings: [], error: String(err.message || err)};
+    }
+    renderFindings();
+    if (state.activeDoc && docKey(role, index) === docKey(state.activeDoc.role, state.activeDoc.index)) {
+      buildThumbnails();
+    }
+    return state.preps[key];
+  })();
+
+  try {
+    return await state.prepPromises[key];
+  } finally {
+    delete state.prepPromises[key];
+  }
+}
+
+async function selectFinding(index) {
+  state.selected = index;
+  renderFindings();
+  const finding = findingByIndex(index);
+  if (!finding) return;
+
+  const ev = (finding.evidence || [])[0];
+  const role = roleFromFile(ev?.file);
+  const doc = docForRole(role);
+
+  if (!doc) {
+    renderDetail(finding, null, 'No stored document');
+    showViewerStatus('Original document is not stored for this run.', true);
+    return;
+  }
+
+  renderDetail(finding, null, 'Locating…');
+  await openDocument(role, doc.index || 1);
+  const prep = await ensurePrep(role, doc.index || 1);
+  const loc = (prep.findings || []).find((x) => x.finding_index === index) || null;
+  renderDetail(finding, loc);
+
+  if (loc?.page) {
+    state.highlight = {
+      page: loc.page,
+      rects: loc.rects || [],
+      status: loc.status,
+      matchedBy: loc.matched_by,
+    };
+    await goToPage(loc.page);
+    if (loc.status === 'approximate') {
+      showViewerStatus('Section located approximately; no exact section heading was found.', true);
+    } else if (!(loc.rects || []).length) {
+      showViewerStatus(`Page ${loc.page} — ${loc.matched_by === 'images' ? 'image evidence' : 'section located'}`, true);
+    } else {
+      showViewerStatus('');
+    }
+  } else {
+    state.highlight = null;
+    drawHighlights();
+    showViewerStatus('Section mapped, but its page could not be located in this document.', true);
+  }
+}
+
+function friendlyStatus(value) {
+  if (!value) return '';
+  const map = {
+    unavailable_plugin_only: 'page inferred',
+    mapped: 'section mapped',
+  };
+  return map[value] || String(value).replace(/_/g, ' ');
+}
+
+function renderDetail(finding, loc, loadingText) {
+  const el = $('#finding-detail');
+  if (!finding) {
+    el.innerHTML = '<div class="empty-state">Choose a finding to read its evidence.</div>';
+    return;
+  }
+
+  const role = roleFromFile((finding.evidence || [])[0]?.file);
+  const inferred = (finding.evidence || [])[0]?.page == null;
+  const sev = finding.severity === 'error' ? 'sev-error' : 'sev-warning';
+  const sevLabel = finding.severity === 'error' ? 'Error' : 'Warning';
+
+  let pageText = 'not located';
+  if (loadingText && !loc) {
+    pageText = loadingText;
+  } else if (loc?.page && loc.status === 'found') {
+    pageText = `p. ${loc.page}${inferred ? ' — inferred' : ''}`;
+  } else if (loc?.page && loc.status === 'approximate') {
+    pageText = `p. ${loc.page} — approximate`;
+  }
+
+  const evidence = (finding.evidence || []).map((ev) => {
+    const evRole = roleFromFile(ev.file);
+    const pageStatus = friendlyStatus(ev.page_status);
+    const sectionStatus = friendlyStatus(ev.section_status);
+    return `<div class="citation">
+      <span class="citation-file">${esc(DOC_LABELS[evRole] || ev.file || 'Document')}</span>
+      <span class="citation-section">${esc(ev.section || 'Section not specified')}</span>
+      <span class="citation-status">${esc(pageStatus)}${pageStatus && sectionStatus ? ' / ' : ''}${esc(sectionStatus)}</span>
+    </div>`;
+  }).join('');
+
+  const actions = [];
+  if (loc?.page) {
+    actions.push(`<button type="button" class="text-action" data-open-page="${loc.page}">Open page</button>`);
+  }
+  if (role && docForRole(role)) {
+    const idx = docForRole(role).index || 1;
+    actions.push(`<a class="text-action" href="/api/runs/${state.runId}/documents/${role}/original?index=${idx}" download>Download document</a>`);
+  }
+
+  el.innerHTML = `
+    <div class="evidence-top">
+      <span class="evidence-check">${esc(finding.check || '—')}</span>
+      <span class="evidence-sev ${sev}">${esc(sevLabel)}</span>
+      <span class="evidence-page">${esc(pageText)}</span>
+    </div>
+    <p class="evidence-message">${esc(finding.message || '')}</p>
+    <dl class="evidence-fields">
+      <div><dt>Expected</dt><dd>${esc(finding.expected || '—')}</dd></div>
+      <div><dt>Found</dt><dd>${esc(finding.found || '—')}</dd></div>
+      <div><dt>Action</dt><dd>${esc(finding.action || '—')}</dd></div>
+      ${finding.period ? `<div><dt>Period</dt><dd>${esc(finding.period)}</dd></div>` : ''}
+      ${finding.subject ? `<div><dt>Subject</dt><dd>${esc(finding.subject)}</dd></div>` : ''}
+    </dl>
+    <div class="evidence-cite">
+      <h4>Evidence</h4>
+      ${evidence || '<p class="muted">No evidence recorded for this finding.</p>'}
+    </div>
+    ${actions.length ? `<div class="evidence-actions">${actions.join('')}</div>` : ''}
+  `;
+
+  el.querySelector('[data-open-page]')?.addEventListener('click', (ev) => {
+    goToPage(Number(ev.currentTarget.dataset.openPage));
+  });
+}
+
+/* ══════════════════════════════════════════════════════════
+   Document tabs / viewer
+   ══════════════════════════════════════════════════════════ */
+
+function renderDocTabs() {
+  const tabs = $('#doc-tabs');
+  if (!state.documents.length) {
+    tabs.innerHTML = '<span class="empty-state">No stored documents.</span>';
+    return;
+  }
+  tabs.innerHTML = state.documents.map((doc) => {
+    const active = state.activeDoc &&
+      state.activeDoc.role === doc.role &&
+      state.activeDoc.index === (doc.index || 1);
+    const label = doc.role === 'history'
+      ? `${DOC_LABELS.history} ${doc.index || 1}`
+      : (DOC_LABELS[doc.role] || doc.role);
+    return `<button type="button" class="doc-tab${active ? ' is-active' : ''}"
+      data-role="${esc(doc.role)}" data-index="${doc.index || 1}">${esc(label)}</button>`;
+  }).join('');
+}
+
+$('#doc-tabs').addEventListener('click', (ev) => {
+  const tab = ev.target.closest('.doc-tab');
+  if (!tab) return;
+  openDocument(tab.dataset.role, Number(tab.dataset.index) || 1);
+});
+
+async function openDocument(role, index = 1, targetPage = null) {
+  const key = docKey(role, index);
+  state.activeDoc = {role, index};
+  renderDocTabs();
+
+  if (state.pdfKey !== key) {
+    showViewerStatus('Preparing document…', true);
+    $('#viewer-empty').classList.add('hidden');
+    try {
+      const pdf = await loadPdf(role, index);
+      state.pdfDoc = pdf;
+      state.pdfKey = key;
+      state.pages = pdf.numPages;
+      state.page = targetPage || 1;
+      buildThumbnails();
+      await renderPage(state.page);
+      showViewerStatus('');
+    } catch (err) {
+      showViewerStatus(`Could not load document: ${err.message || err}`, true);
+    }
+  } else if (targetPage) {
+    await goToPage(targetPage);
+  }
+}
+
+async function loadPdf(role, index = 1) {
+  const key = docKey(role, index);
+  if (state.pdfs[key]) return state.pdfs[key];
+  const url = `/api/runs/${state.runId}/documents/${role}/pdf?index=${index}`;
+  const task = pdfjsLib.getDocument({url, ...PDF_OPTIONS});
+  const pdf = await task.promise;
+  state.pdfs[key] = pdf;
+  return pdf;
+}
+
+async function renderPage(num) {
+  if (!state.pdfDoc) return;
+  const pageNumber = Math.max(1, Math.min(state.pages, Number(num) || 1));
+  state.page = pageNumber;
+
+  const page = await state.pdfDoc.getPage(pageNumber);
+  const base = page.getViewport({scale: 1});
+  let scale;
+  if (state.zoom === 'fit') {
+    const stage = $('#pdf-stage');
+    const available = Math.max(320, stage.clientWidth - 40);
+    scale = Math.min(2.5, Math.max(0.4, available / base.width));
+  } else {
+    scale = Number(state.zoom) || 1;
+  }
+
+  const viewport = page.getViewport({scale});
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const canvas = $('#pdf-canvas');
+  const ctx = canvas.getContext('2d');
+  canvas.width = Math.floor(viewport.width * dpr);
+  canvas.height = Math.floor(viewport.height * dpr);
+  canvas.style.width = `${viewport.width}px`;
+  canvas.style.height = `${viewport.height}px`;
+
+  if (state.renderTask) {
+    try { state.renderTask.cancel(); } catch (_) {}
+    try { await state.renderTask.promise; } catch (_) {}
+  }
+  state.renderTask = page.render({
+    canvasContext: ctx,
+    viewport,
+    transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+  });
+  try {
+    await state.renderTask.promise;
+  } catch (err) {
+    if (err?.name !== 'RenderingCancelledException') throw err;
+  }
+
+  $('#pdf-page-wrap').classList.remove('hidden');
+  $('#page-input').value = pageNumber;
+  $('#page-total').textContent = `/ ${state.pages}`;
+  drawHighlights();
+  updateThumbCurrent();
+}
+
+async function goToPage(num) {
+  await renderPage(num);
+  $('#pdf-stage').scrollTop = 0;
+}
+
+function drawHighlights() {
+  const layer = $('#highlight-layer');
+  layer.innerHTML = '';
+  const hl = state.highlight;
+  if (!hl || hl.page !== state.page) return;
+  for (const rect of hl.rects || []) {
+    const div = document.createElement('div');
+    div.className = 'hl' + (hl.status === 'approximate' ? ' approx' : '') +
+      (hl.matchedBy === 'images' ? ' info' : '');
+    div.style.left = `${rect[0] * 100}%`;
+    div.style.top = `${rect[1] * 100}%`;
+    div.style.width = `${Math.max(0.2, (rect[2] - rect[0]) * 100)}%`;
+    div.style.height = `${Math.max(0.2, (rect[3] - rect[1]) * 100)}%`;
+    layer.appendChild(div);
+  }
+}
+
+$('#prev-page').addEventListener('click', () => goToPage(state.page - 1));
+$('#next-page').addEventListener('click', () => goToPage(state.page + 1));
+$('#page-input').addEventListener('change', () => goToPage(Number($('#page-input').value)));
+$('#page-input').addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter') { ev.preventDefault(); goToPage(Number($('#page-input').value)); }
+});
+$('#zoom-select').addEventListener('change', async () => {
+  state.zoom = $('#zoom-select').value;
+  if (state.pdfDoc) await renderPage(state.page);
+});
+$('#toggle-thumbs').addEventListener('click', () => {
+  state.thumbsVisible = !state.thumbsVisible;
+  updateThumbsVisibility();
+});
+
+function updateThumbsVisibility() {
+  $('.viewer-body').classList.toggle('thumbs-hidden', !state.thumbsVisible);
+}
+
+/* ── Thumbnails ─────────────────────────────────────────── */
+
+function buildThumbnails() {
+  const strip = $('#thumb-strip');
+  if (!strip) return;
+  strip.innerHTML = '';
+  if (state.thumbObserver) state.thumbObserver.disconnect();
+  if (!state.pdfDoc) return;
+
+  const prep = state.activeDoc
+    ? state.preps[docKey(state.activeDoc.role, state.activeDoc.index)] || null
+    : null;
+  const findingPages = new Map();
+  for (const loc of prep?.findings || []) {
+    if (!loc.page) continue;
+    const prev = findingPages.get(loc.page) || {count: 0, warning: true};
+    prev.count += 1;
+    if (loc.severity === 'error') prev.warning = false;
+    findingPages.set(loc.page, prev);
+  }
+
+  state.thumbObserver = new IntersectionObserver((entries, observer) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      observer.unobserve(entry.target);
+      renderThumb(entry.target);
+    }
+  }, {root: strip, rootMargin: '120px'});
+
+  for (let n = 1; n <= state.pages; n += 1) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'thumb-btn';
+    btn.dataset.page = String(n);
+    const canvas = document.createElement('canvas');
+    btn.appendChild(canvas);
+    const num = document.createElement('span');
+    num.className = 'thumb-num';
+    num.textContent = String(n);
+    btn.appendChild(num);
+    const marker = findingPages.get(n);
+    if (marker) {
+      const dot = document.createElement('span');
+      dot.className = 'thumb-dot' + (marker.warning ? ' warning' : '');
+      dot.textContent = String(marker.count);
+      btn.appendChild(dot);
+    }
+    btn.addEventListener('click', () => goToPage(n));
+    strip.appendChild(btn);
+    state.thumbObserver.observe(btn);
+  }
+  updateThumbCurrent();
+}
+
+async function renderThumb(btn) {
+  if (!state.pdfDoc || btn.dataset.rendered) return;
+  btn.dataset.rendered = '1';
+  const n = Number(btn.dataset.page);
+  try {
+    const page = await state.pdfDoc.getPage(n);
+    const base = page.getViewport({scale: 1});
+    const scale = 84 / base.width;
+    const viewport = page.getViewport({scale});
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const canvas = $('canvas', btn);
+    canvas.width = Math.floor(viewport.width * dpr);
+    canvas.height = Math.floor(viewport.height * dpr);
+    canvas.style.width = `${viewport.width}px`;
+    canvas.style.height = `${viewport.height}px`;
+    await page.render({
+      canvasContext: canvas.getContext('2d'),
+      viewport,
+      transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
+    }).promise;
+  } catch (_) { /* ignore thumbnail errors */ }
+}
+
+function updateThumbCurrent() {
+  $$('.thumb-btn').forEach((btn) => {
+    btn.classList.toggle('is-current', Number(btn.dataset.page) === state.page);
+  });
+}
+
+/* ══════════════════════════════════════════════════════════
+   Navigation / misc
+   ══════════════════════════════════════════════════════════ */
+
+$('#new-analysis').addEventListener('click', resetToUpload);
+
+function resetToUpload() {
+  stopPolling();
+  state.runId = null;
+  state.run = null;
+  state.final = null;
+  state.findings = [];
+  state.documents = [];
+  state.selected = null;
+  state.preps = {};
+  state.prepPromises = {};
+  state.pdfs = {};
+  state.pdfDoc = null;
+  state.pdfKey = null;
+  state.highlight = null;
+  state.page = 1;
+  state.pages = 0;
+
+  for (const key of Object.keys(FILES)) FILES[key] = [];
+  Object.keys(FILES).forEach(renderCard);
+  $('#upload-form').reset();
+  $('#files-summary').innerHTML = '';
+  $('#findings-list').innerHTML = '';
+  $('#finding-detail').innerHTML = '<div class="empty-state">Choose a finding to read its evidence.</div>';
+  $('#iso-output').innerHTML = '';
+  $('#summary-preview').textContent = '';
+  $('#kpi-summary').innerHTML = '';
+  $('#milestone-summary').innerHTML = '';
+  $('#not-verified').innerHTML = '';
+  $('#overall-badges').innerHTML = '';
+  $('#doc-tabs').innerHTML = '';
+  $('#thumb-strip').innerHTML = '';
+  $('#pdf-page-wrap').classList.add('hidden');
+  $('#viewer-empty').classList.remove('hidden');
+  setMode('workflow');
+  showView('upload');
+  loadRuns();
+}
+
+async function refreshDifyStatus() {
+  const dot = $('#dify-dot');
+  if (!dot) return;
+  try {
+    const d = await (await fetch('/api/health')).json();
+    dot.classList.toggle('is-ok', d.status === 'ok');
+    dot.classList.toggle('is-down', d.status !== 'ok');
+  } catch (_) {
+    dot.classList.add('is-down');
+  }
+}
 
 $('#health-btn').addEventListener('click', async () => {
-    try {
-        const r = await fetch('/api/health');
-        const d = await r.json();
-        if (d.status === 'ok') {
-            alert('Dify OK: ' + d.app_name + ' (' + d.workflow_mode + ')');
-        } else {
-            alert('Dify UNAVAILABLE');
-        }
-    } catch (_) {
-        alert('Health check failed.');
+  try {
+    const r = await fetch('/api/health');
+    const d = await r.json();
+    await refreshDifyStatus();
+    alert(d.status === 'ok'
+      ? `Dify OK: ${d.app_name} (${d.workflow_mode})\nStatic files: ${d.style_exists ? 'OK' : 'MISSING'}`
+      : 'Dify UNAVAILABLE');
+  } catch (_) {
+    alert('Health check failed.');
+  }
+});
+
+document.addEventListener('keydown', (ev) => {
+  if ($('#result-view').classList.contains('hidden')) return;
+  const tag = (ev.target.tagName || '').toLowerCase();
+  if (['input', 'select', 'textarea'].includes(tag)) return;
+  if (ev.key === 'ArrowLeft') goToPage(state.page - 1);
+  if (ev.key === 'ArrowRight') goToPage(state.page + 1);
+});
+
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (!$('#result-view').classList.contains('hidden') && state.pdfDoc && state.zoom === 'fit') {
+      renderPage(state.page);
     }
+  }, 180);
 });
 
-$('#refresh-runs').addEventListener('click', ev => {
-    ev.preventDefault();
-    loadRuns();
+/* ══════════════════════════════════════════════════════════
+   Init
+   ══════════════════════════════════════════════════════════ */
+
+function checkStylesheet() {
+  const loaded = [...document.styleSheets].some((sheet) =>
+    String(sheet.href || '').includes('/static/style.css'),
+  );
+  if (loaded) return;
+
+  const banner = document.createElement('div');
+  banner.style.cssText = [
+    'position:fixed', 'inset:0 0 auto 0', 'z-index:9999',
+    'padding:12px 16px', 'background:#fef3f2', 'color:#b42318',
+    'font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
+    'border-bottom:1px solid #fecdca',
+  ].join(';');
+  banner.textContent =
+    'Stylesheet did not load. Open ' +
+    new URL('/static/style.css', location.href).href +
+    ' directly. Make sure the portal is opened at http://127.0.0.1:8000/ (not as a file).';
+  document.body.prepend(banner);
+}
+
+checkStylesheet();
+refreshDifyStatus();
+updateThumbsVisibility();
+setMode('workflow');
+loadRuns().then(() => {
+  const params = new URLSearchParams(window.location.search);
+  const deepRun = params.get('run');
+  if (deepRun) openRun(deepRun, params.get('finding'));
 });
-
-/* ═══════════════════════════════════════════════════════
-   8. Init
-   ═══════════════════════════════════════════════════════ */
-
-document.addEventListener('DOMContentLoaded', loadRuns);
-
-/* ── Formatting helpers ─────────────────────────────── */
-
-function fmtSec(s) {
-    s = Number(s) || 0;
-    if (s < 60) return Math.round(s) + 's';
-    if (s < 3600) return Math.floor(s / 60) + 'm ' + Math.round(s % 60) + 's';
-    return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
-}
-
-function esc(s) {
-    const d = document.createElement('div');
-    d.textContent = String(s);
-    return d.innerHTML;
-}

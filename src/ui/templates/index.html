@@ -4,105 +4,260 @@
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
   <title>A6</title>
+  <link rel="icon" href="data:,"/>
   <link rel="stylesheet" href="/static/style.css"/>
 </head>
 <body>
 
 <header class="top-bar">
-  <h1>A6</h1>
-  <button id="health-btn" class="btn-sm btn-outline">Check Dify</button>
+  <div class="masthead">
+    <span class="wordmark">A6</span>
+    <span class="masthead-sub">Operational report review</span>
+  </div>
+  <div class="top-meta">
+    <span class="status-line"><span class="status-dot" id="dify-dot"></span>Dify</span>
+    <button id="runs-toggle" class="text-action" type="button">Runs</button>
+    <button id="health-btn" class="text-action" type="button">Check connection</button>
+  </div>
 </header>
 
-<main class="main-layout">
-  <!-- Left: upload + progress/results -->
-  <div class="panel primary-panel">
+<main class="app-shell">
 
-    <!-- Upload form (hidden after submit) -->
-    <section id="upload-section">
-      <h2>Upload Documents</h2>
+  <!-- ── Intake ─────────────────────────────────────────────── -->
+  <section id="upload-view" class="view upload-view">
+    <div class="intake-sheet">
+      <div class="sheet-head">
+        <h2>Intake</h2>
+        <p id="intake-description">One current report is required. Proposal, previous reports and supporting documents help the review.</p>
+      </div>
+
+      <div class="intake-mode" role="tablist" aria-label="Intake mode">
+        <button id="mode-workflow" class="mode-tab is-active" type="button" role="tab" aria-selected="true">Run workflow</button>
+        <button id="mode-import" class="mode-tab" type="button" role="tab" aria-selected="false">Import result <span class="debug-tag">debug</span></button>
+      </div>
+
       <form id="upload-form" enctype="multipart/form-data">
-
-        <div class="drop-zone-row">
-          <div class="drop-zone" data-field="report_document" data-required="true" data-multiple="false">
-            <label class="drop-label" for="file-report">Report Document *</label>
-            <p class="hint">The main operational report (required). Drag &amp; drop or click to browse.</p>
-            <div class="chosen"></div>
+        <div class="doc-grid">
+          <div class="doc-card intake-row intake-current" data-field="report_document" data-required="true" data-multiple="false" data-placeholder="Drop the operational report here" tabindex="0" role="button">
+            <span class="role-index mono">01</span>
+            <div class="intake-main">
+              <span class="role-name">Current report</span>
+              <span class="doc-file">Drop the operational report here</span>
+            </div>
+            <span class="intake-note">The report being assessed</span>
+            <span class="intake-flag" id="report-flag">Required</span>
+            <span class="intake-side">
+              <span class="intake-action">Choose</span>
+              <button type="button" class="doc-remove text-action hidden">Remove</button>
+            </span>
             <input id="file-report" type="file" name="report_document" accept=".docx"/>
           </div>
-        </div>
 
-        <div class="drop-zone-row">
-          <div class="drop-zone" data-field="report_proposal" data-required="false" data-multiple="false">
-            <label class="drop-label" for="file-proposal">Proposal</label>
-            <p class="hint">Signed agreement or proposal (optional). Drag &amp; drop or click.</p>
-            <div class="chosen"></div>
+          <div class="doc-card intake-row" data-field="report_proposal" data-required="false" data-multiple="false" data-placeholder="Drop .docx or choose a file" tabindex="0" role="button">
+            <span class="role-index mono">02</span>
+            <div class="intake-main">
+              <span class="role-name">Proposal</span>
+              <span class="doc-file">Drop .docx or choose a file</span>
+            </div>
+            <span class="intake-note">Signed agreement or proposal</span>
+            <span class="intake-flag">Optional</span>
+            <span class="intake-side">
+              <span class="intake-action">Choose</span>
+              <button type="button" class="doc-remove text-action hidden">Remove</button>
+            </span>
             <input id="file-proposal" type="file" name="report_proposal" accept=".docx"/>
           </div>
-        </div>
 
-        <div class="drop-zone-row">
-          <div class="drop-zone" data-field="supporting_doc" data-required="false" data-multiple="false">
-            <label class="drop-label" for="file-supporting">Supporting Document</label>
-            <p class="hint">Supporting schedule or evidence document (optional). Drag &amp; drop or click.</p>
-            <div class="chosen"></div>
+          <div class="doc-card intake-row" data-field="supporting_doc" data-required="false" data-multiple="false" data-placeholder="Drop evidence or photos here" tabindex="0" role="button">
+            <span class="role-index mono">03</span>
+            <div class="intake-main">
+              <span class="role-name">Supporting document</span>
+              <span class="doc-file">Drop evidence or photos here</span>
+            </div>
+            <span class="intake-note">Schedules, evidence, photos</span>
+            <span class="intake-flag">Optional</span>
+            <span class="intake-side">
+              <span class="intake-action">Choose</span>
+              <button type="button" class="doc-remove text-action hidden">Remove</button>
+            </span>
             <input id="file-supporting" type="file" name="supporting_doc" accept=".docx"/>
           </div>
-        </div>
 
-        <div class="drop-zone-row">
-          <div class="drop-zone" data-field="report_history" data-required="false" data-multiple="true">
-            <label class="drop-label" for="file-history">Report History <span class="opt-tag">optional</span></label>
-            <p class="hint">Earlier operational reports. May select several, or leave this empty to run without history.</p>
-            <div class="chosen"></div>
+          <div class="doc-card intake-row" data-field="report_history" data-required="false" data-multiple="true" data-placeholder="Drop .docx or choose files" tabindex="0" role="button">
+            <span class="role-index mono">04</span>
+            <div class="intake-main">
+              <span class="role-name">Previous reports</span>
+              <span class="doc-file">Drop .docx or choose files</span>
+            </div>
+            <span class="intake-note">Earlier operational reports, multiple allowed</span>
+            <span class="intake-flag">Optional</span>
+            <span class="intake-side">
+              <span class="intake-action">Choose</span>
+              <button type="button" class="doc-remove text-action hidden">Remove all</button>
+            </span>
             <input id="file-history" type="file" name="report_history" multiple accept=".docx"/>
           </div>
         </div>
 
-        <div class="field-row">
-          <label for="select-mode">Output Format</label>
-          <select id="select-mode" name="output_mode">
-            <option value="json" selected>JSON</option>
-            <option value="human">Human-readable</option>
-          </select>
+        <div class="doc-card intake-row import-row hidden" id="import-row" data-field="result_file" data-required="true" data-multiple="false" data-placeholder="Drop final.json or response.json" tabindex="0" role="button">
+          <span class="role-index mono">05</span>
+          <div class="intake-main">
+            <span class="role-name">Workflow result</span>
+            <span class="doc-file">Drop final.json or response.json</span>
+          </div>
+          <span class="intake-note">final.json or a full Dify response.json</span>
+          <span class="intake-flag">Required</span>
+          <span class="intake-side">
+            <span class="intake-action">Choose</span>
+            <button type="button" class="doc-remove text-action hidden">Remove</button>
+          </span>
+          <input id="file-result" type="file" name="result_file" accept=".json"/>
         </div>
 
-        <button type="submit" class="btn btn-primary" id="submit-btn">Submit Analysis</button>
+        <div class="intake-submit">
+          <span id="output-wrap" class="output-wrap">
+            <label for="output-mode">Output</label>
+            <select id="output-mode" name="output_mode" class="select-line">
+              <option value="json" selected>JSON</option>
+              <option value="human">Human-readable</option>
+            </select>
+          </span>
+          <button type="submit" id="submit-btn" class="btn-ink">Submit for review →</button>
+        </div>
       </form>
-    </section>
+    </div>
 
-    <!-- Progress (shown during run) -->
-    <section id="progress-section" class="hidden">
-      <h2>Progress</h2>
-      <div class="status-bar">
-        <span id="phase-badge" class="badge badge-blue">Pending</span>
-        <span id="elapsed-text" class="elapsed">&hellip; s</span>
-        <button id="stop-btn" class="btn-sm btn-outline hidden">Stop</button>
+    <aside class="ledger-panel" id="runs-panel">
+      <div class="ledger-head">
+        <h2>Recent runs</h2>
+        <button id="refresh-runs" class="text-action" type="button">Refresh</button>
       </div>
-      <pre id="status-text" class="status-text">&nbsp;</pre>
+      <ul id="runs-list" class="ledger"></ul>
+      <button id="clear-runs" class="text-action danger-text" type="button">Clear all</button>
+    </aside>
+  </section>
+
+  <!-- ── Progress ───────────────────────────────────────────── -->
+  <section id="progress-view" class="view hidden">
+    <div class="progress-sheet">
+      <div class="sheet-head">
+        <h2>Review in progress</h2>
+        <button id="progress-back" class="text-action" type="button">Back</button>
+      </div>
+      <div class="progress-line">
+        <span id="phase-badge" class="phase">Pending</span>
+        <span id="elapsed-text" class="mono"></span>
+        <span class="spacer"></span>
+        <button id="stop-btn" class="text-action danger-text hidden" type="button">Stop</button>
+      </div>
+      <p id="status-text" class="muted"></p>
       <ul id="files-summary" class="file-list"></ul>
-    </section>
+    </div>
+  </section>
 
-    <!-- Results (shown when complete / failed) -->
-    <section id="result-section" class="hidden">
-      <h2>Results</h2>
-      <div id="result-content" class="result-body"></div>
-      <div class="actions-row">
-        <button class="btn btn-primary" id="new-run-btn">New Analysis</button>
-        <button class="btn btn-sm btn-outline" id="download-all-btn">Download Full Response</button>
+  <!-- ── Result ─────────────────────────────────────────────── -->
+  <section id="result-view" class="view hidden">
+    <div class="case-head">
+      <div class="case-heading">
+        <div class="case-kicker" id="case-kicker">Operational report review</div>
+        <h2 id="result-title" class="case-title"></h2>
       </div>
-    </section>
+      <div id="overall-badges" class="case-verdict"></div>
+      <button id="new-analysis" class="text-action" type="button">New analysis</button>
+    </div>
 
-  </div>
+    <details id="summary-band" class="cover-sheet">
+      <summary>
+        <span class="cover-title">Assessment summary</span>
+        <span id="summary-preview" class="cover-preview"></span>
+        <span class="cover-toggle">Open</span>
+      </summary>
+      <div class="cover-body">
+        <div id="iso-output" class="reading"></div>
+        <div class="cover-tables">
+          <section>
+            <h3>KPI</h3>
+            <div id="kpi-summary"></div>
+          </section>
+          <section>
+            <h3>Milestones</h3>
+            <div id="milestone-summary"></div>
+          </section>
+          <section>
+            <h3>Not verified</h3>
+            <div id="not-verified"></div>
+          </section>
+        </div>
+      </div>
+    </details>
 
-  <!-- Right: recent runs -->
-  <aside class="panel side-panel">
-    <h2>Recent Runs</h2>
-    <ul id="runs-list"></ul>
-    <a href="#" class="btn btn-sm btn-outline" id="refresh-runs">Refresh</a>
-  </aside>
+    <div class="desk">
+      <aside class="index-panel">
+        <div class="index-head">
+          <h3>Findings</h3>
+          <select id="finding-filter" class="select-line">
+            <option value="all">All</option>
+            <option value="error">Errors</option>
+            <option value="warning">Warnings</option>
+          </select>
+        </div>
+        <ul id="findings-list" class="finding-index"></ul>
+      </aside>
 
+      <section class="viewer">
+        <div id="doc-tabs" class="doc-tabs"></div>
+
+        <div class="folio">
+          <button id="prev-page" class="folio-btn" type="button" title="Previous page">‹</button>
+          <span class="folio-page">
+            <input id="page-input" class="page-input mono" type="number" min="1" value="1"/>
+            <span id="page-total" class="mono">/ 0</span>
+          </span>
+          <span class="spacer"></span>
+          <select id="zoom-select" class="select-line">
+            <option value="fit">Fit width</option>
+            <option value="0.75">75%</option>
+            <option value="1">100%</option>
+            <option value="1.25">125%</option>
+            <option value="1.5">150%</option>
+          </select>
+          <button id="toggle-thumbs" class="text-action" type="button">Pages</button>
+          <button id="next-page" class="folio-btn" type="button" title="Next page">›</button>
+        </div>
+
+        <div class="viewer-body">
+          <aside id="thumb-strip" class="thumb-strip"></aside>
+          <div id="pdf-stage" class="pdf-stage">
+            <div id="viewer-empty" class="empty-state">Choose a finding to open its document.</div>
+            <div id="pdf-page-wrap" class="pdf-page-wrap hidden">
+              <canvas id="pdf-canvas"></canvas>
+              <div id="highlight-layer" class="highlight-layer"></div>
+            </div>
+            <div id="viewer-status" class="viewer-status hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <aside class="evidence-panel">
+        <div id="finding-detail" class="evidence-body"></div>
+      </aside>
+    </div>
+  </section>
 </main>
 
-<script src="/static/app.js"></script>
+<!-- ── Runs drawer ──────────────────────────────────────────── -->
+<div id="runs-drawer" class="drawer hidden">
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <aside class="drawer-panel">
+    <div class="ledger-head">
+      <h2>Recent runs</h2>
+      <button id="drawer-close" class="text-action" type="button">Close</button>
+    </div>
+    <ul id="drawer-runs-list" class="ledger"></ul>
+    <button id="drawer-clear-runs" class="text-action danger-text" type="button">Clear all</button>
+  </aside>
+</div>
+
+<script type="module" src="/static/app.js"></script>
 </body>
 </html>
