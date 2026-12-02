@@ -9,12 +9,18 @@ workflow, then reviewing findings page by page with section highlighting.
   Previous Reports (multiple).
 - Live progress while Dify runs, plus Recent Runs with delete / clear.
 - DOCX → PDF conversion with LibreOffice, so pages are real, fixed pages.
-- PDF.js viewer: page navigation, fit-width/zoom, page thumbnails, lazy rendering.
-- Case-file visual language: paper, ink, one signal red for findings and the
-  examiner stamp; Bahnschrift for the docket, Sitka Text for reading, Consolas
-  for page references.
-- Clicking a finding jumps to its document page and highlights the evidence
-  line/section.
+- PDF.js viewer: page navigation, fit-width/zoom, pre-generated page
+  thumbnails and independent scrolling inside a fixed-height document pane.
+- Result layout: document viewer on the left, Findings in the middle, finding
+  detail on the right. Clicking a finding switches to the evidence document,
+  jumps to the page and highlights the evidence line.
+- Image evidence tab: images extracted from the source DOCX in document order,
+  with KPI/milestone mapping, description on the right, and an explicit
+  `Unrelated image` state when neither KPI nor milestone maps.
+- Proposal is stored for the record but its result-page tab is hidden.
+- Case-file visual language: 16px base type, paper, ink, one signal red for
+  findings and the examiner stamp; Bahnschrift for the docket, Sitka Text for
+  reading, Consolas for page references.
 - ISO 24495 plain-language output in the Summary band, with KPI, milestone and
   not-verified snapshots.
 - Fallbacks: findings are always shown; if a section cannot be located, the UI
@@ -57,7 +63,7 @@ From `C:\Users\User1\Desktop\project\A6\UI`, the simplest option is:
 Or run uvicorn directly:
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn ui.app:app --app-dir src --host 127.0.0.1 --port 8000
+.\.venv\Scripts\python.exe -m uvicorn ui.app:app --app-dir src --host 0.0.0.0 --port 8000
 ```
 
 Open <http://127.0.0.1:8000>. Do **not** open
@@ -102,8 +108,14 @@ SOFFICE_PATH=C:\Program Files\LibreOffice\program\soffice.com
    mapped-but-unlocated state.
 
 Import mode skips steps 2–3: the uploaded result is saved as `final.json`,
-counts are computed, and the run is marked `source: "import"`. PDF conversion
-and page location still run on first view.
+counts are computed, and the run is marked `source: "import"`. The exact
+uploaded JSON is kept as `source_result.json`.
+
+After a run completes or is imported, a background warm-up converts non-proposal
+documents to PDF, computes finding locations, extracts images in DOCX source
+order, generates page thumbnails and writes `record.json` with original
+filenames, sizes and SHA-256 hashes. If warm-up is still running, the first view
+falls back to lazy preparation.
 
 ## API
 
@@ -116,6 +128,10 @@ and page location still run on first view.
 | `GET` | `/api/runs/{id}/documents/{role}/original` | Download original DOCX |
 | `GET` | `/api/runs/{id}/documents/{role}/pdf` | Cached PDF (converts on demand) |
 | `GET` | `/api/runs/{id}/documents/{role}/prep` | Page count, finding locations, headings |
+| `GET` | `/api/runs/{id}/documents/{role}/thumbnails/{page}` | Pre-generated page thumbnail |
+| `GET` | `/api/runs/{id}/images` | Image evidence manifest with local image URLs |
+| `GET` | `/api/runs/{id}/images/{source}/{index}` | Extracted evidence image |
+| `GET` | `/api/runs/{id}/record` | Original-file and image record with hashes |
 | `POST` | `/api/runs/{id}/cancel` | Cancel a pending/running run |
 | `DELETE` | `/api/runs/{id}` | Delete one run and its files |
 | `DELETE` | `/api/history` | Delete all runs |
@@ -137,6 +153,15 @@ runs/
     output_meta.json
     result.json
     documents.json
+    images.json
+    record.json
+    source_result.json     # imported runs only
+    images/
+      support/
+        001.png
+    thumbnails/
+      report_final_001/
+        001.jpg
     documents/
       report_final/
         original.docx

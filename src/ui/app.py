@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -184,6 +185,7 @@ async def import_run(
     for role, filename, data in uploads:
         documents.save_upload(run_dir, role, filename, data)
 
+    (run_dir / "source_result.json").write_bytes(raw)
     storage.save_final(run_id, final)
     (run_dir / "output.txt").write_text(
         json.dumps(final, ensure_ascii=False, indent=2),
@@ -231,6 +233,11 @@ async def import_run(
         files=[d.get("filename") for d in docs],
         detail=f"Imported workflow result — {len(findings)} findings",
     )
+    threading.Thread(
+        target=documents.warm_run,
+        args=(storage, run_id, "import", result_file.filename),
+        daemon=True,
+    ).start()
     return {"run_id": run_id}
 
 
@@ -315,8 +322,92 @@ async def download_pdf(run_id: str, role: str, index: int = Query(1)):
     except Exception as exc:
         raise HTTPException(500, f"PDF conversion failed: {type(exc).__name__}: {exc}")
     path = _run_dir(run_id) / entry["pdf"]
-    return FileResponse(str(path), media_type="application/pdf",
-                        filename=f"{role}.pdf")
+    return FileResponse(
+        str(path),
+        media_type="application/pdf",
+        filename=f"{role}.pdf",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.get("/api/runs/{run_id}/documents/{role}/thumbnails/{page}")
+async def document_thumbnail(
+    run_id: str,
+    role: str,
+    page: int,
+    index: int = Query(1),
+):
+    run_dir = _run_dir(run_id)
+    path = run_dir / "thumbnails" / f"{role}_{index:03d}" / f"{page:03d}.jpg"
+    if not path.exists():
+        raise HTTPException(404, "Thumbnail not generated.")
+    return FileResponse(
+        str(path),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.get("/api/runs/{run_id}/images")
+async def run_images(run_id: str):
+    if not storage.get(run_id):
+        raise HTTPException(404, "Run not found.")
+    run_dir = _run_dir(run_id)
+    manifest_path = run_dir / "images.json"
+    if not manifest_path.exists():
+        final_path = run_dir / "final.json"
+        final = {}
+        if final_path.exists():
+            try:
+                final = json.loads(final_path.read_text(encoding="utf-8"))
+            except Exception:
+                final = {}
+        documents.extract_images(run_dir, final)
+    try:
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        payload = {"photos": []}
+    for photo in payload.get("photos") or []:
+        if photo.get("local_path"):
+            photo["url"] = (
+                f"/api/runs/{run_id}/images/"
+                f"{photo.get('source')}/{photo.get('source_index')}"
+            )
+    return payload
+
+
+@app.get("/api/runs/{run_id}/images/{source}/{image_index}")
+async def run_image(run_id: str, source: str, image_index: int):
+    run_dir = _run_dir(run_id)
+    manifest_path = run_dir / "images.json"
+    if not manifest_path.exists():
+        raise HTTPException(404, "Image manifest not found.")
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    match = next(
+        (
+            photo for photo in (payload.get("photos") or [])
+            if str(photo.get("source")) == source
+            and int(photo.get("source_index") or 0) == image_index
+        ),
+        None,
+    )
+    if not match or not match.get("local_path"):
+        raise HTTPException(404, "Image not extracted.")
+    path = run_dir / match["local_path"]
+    if not path.exists():
+        raise HTTPException(404, "Image file missing.")
+    return FileResponse(
+        str(path),
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.get("/api/runs/{run_id}/record")
+async def run_record(run_id: str):
+    path = _run_dir(run_id) / "record.json"
+    if not path.exists():
+        raise HTTPException(404, "Record not ready.")
+    return FileResponse(str(path), media_type="application/json")
 
 
 @app.get("/api/runs/{run_id}/documents/{role}/prep")

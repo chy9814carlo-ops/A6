@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import tempfile
 import threading
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -602,3 +604,236 @@ def prepare_all(run_dir: Path) -> Dict[str, Any]:
                 "error": f"{type(exc).__name__}: {exc}",
             }
     return out
+
+
+# ---------------------------------------------------------------------------
+# Images, thumbnails, record, warm-up
+# ---------------------------------------------------------------------------
+
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+_SOURCE_ORDER = {"report": 0, "support": 1, "history": 2}
+
+
+def _natural_key(name: str):
+    return [
+        int(part) if part.isdigit() else part.lower()
+        for part in re.split(r"(\d+)", str(name))
+    ]
+
+
+def _docx_media(docx: Path) -> List[Tuple[str, bytes]]:
+    if not docx.exists():
+        return []
+    with zipfile.ZipFile(docx) as archive:
+        names = [
+            name for name in archive.namelist()
+            if name.startswith("word/media/") and not name.endswith("/")
+        ]
+        names.sort(key=lambda name: _natural_key(Path(name).stem))
+        return [(Path(name).name, archive.read(name)) for name in names]
+
+
+def _image_document(run_dir: Path, photo: Dict[str, Any]) -> Tuple[Optional[str], int]:
+    source = str(photo.get("source") or "").lower()
+    if source == "report":
+        return "report_final", 1
+    if source == "support":
+        return "supporting_doc", 1
+    if source == "history":
+        wanted = str(photo.get("source_file_name") or "")
+        for entry in list_documents(run_dir):
+            if entry.get("role") == "history" and (
+                not wanted or entry.get("filename") == wanted
+            ):
+                return "history", int(entry.get("index") or 1)
+        return "history", 1
+    return None, 1
+
+
+def extract_images(run_dir: Path, final: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract evidence photos from the source DOCX in document order."""
+    image_compare = (
+        final.get("image_compare")
+        or (final.get("data") or {}).get("image_compare")
+        or {}
+    )
+    photos = [
+        photo for photo in ((image_compare.get("photos") or {}).get("photos") or [])
+        if isinstance(photo, dict)
+    ]
+    photos.sort(key=lambda p: (
+        _SOURCE_ORDER.get(str(p.get("source") or ""), 9),
+        int(p.get("source_index") or p.get("index") or 0),
+    ))
+
+    images_dir = run_dir / "images"
+    out: List[Dict[str, Any]] = []
+    media_cache: Dict[str, List[Tuple[str, bytes]]] = {}
+
+    for photo in photos:
+        source = str(photo.get("source") or "support").lower()
+        index = int(photo.get("source_index") or photo.get("index") or 0)
+        role, doc_index = _image_document(run_dir, photo)
+        status = "missing"
+        local_path = None
+
+        if role:
+            entry = get_document(run_dir, role, doc_index)
+            if entry:
+                original = run_dir / entry["original"]
+                cache_key = f"{role}:{doc_index}"
+                if cache_key not in media_cache:
+                    media_cache[cache_key] = _docx_media(original)
+                media = media_cache[cache_key]
+                if 1 <= index <= len(media):
+                    filename, data = media[index - 1]
+                    ext = Path(filename).suffix.lower()
+                    if ext in _IMAGE_EXTS:
+                        target_dir = images_dir / source
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        target = target_dir / f"{index:03d}{ext}"
+                        target.write_bytes(data)
+                        local_path = str(target.relative_to(run_dir)).replace("\\", "/")
+                        status = "ok"
+                    else:
+                        status = "unsupported"
+
+        is_unrelated = bool(photo.get("unrelated")) or (
+            photo.get("kpi_no") is None and photo.get("milestone_no") is None
+        )
+        out.append({
+            **photo,
+            "is_unrelated": is_unrelated,
+            "extract_status": status,
+            "local_path": local_path,
+        })
+
+    support_images = image_compare.get("support_images") or {}
+    payload = {
+        "photos": out,
+        "excluded": support_images.get("excluded") or [],
+        "unmapped": support_images.get("unmapped") or [],
+        "source_summary": image_compare.get("source_summary") or {},
+    }
+    (run_dir / "images.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return payload
+
+
+def generate_thumbnails(run_dir: Path, role: str, index: int = 1, width: int = 120) -> List[Path]:
+    entry = ensure_pdf(run_dir, role, index)
+    pdf_path = run_dir / entry["pdf"]
+    thumb_dir = run_dir / "thumbnails" / f"{role}_{index:03d}"
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    for old in thumb_dir.glob("*.jpg"):
+        old.unlink(missing_ok=True)
+
+    made: List[Path] = []
+    with pymupdf.open(str(pdf_path)) as doc:
+        for page_number, page in enumerate(doc, 1):
+            zoom = max(0.05, width / max(float(page.rect.width), 1.0))
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+            target = thumb_dir / f"{page_number:03d}.jpg"
+            pix.save(str(target))
+            made.append(target)
+    return made
+
+
+def write_record(
+    storage: Any,
+    run_id: str,
+    source: str = "workflow",
+    result_source: Optional[str] = None,
+) -> Dict[str, Any]:
+    run_dir = storage.base / run_id
+    entry = storage.get(run_id)
+    documents = list_documents(run_dir)
+    originals = []
+    for doc in documents:
+        path = run_dir / doc["original"]
+        digest = ""
+        if path.exists():
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        originals.append({
+            "role": doc.get("role"),
+            "index": doc.get("index") or 1,
+            "filename": doc.get("filename"),
+            "size": doc.get("size"),
+            "sha256": digest,
+            "path": doc.get("original"),
+            "pages": doc.get("pages"),
+        })
+
+    images_path = run_dir / "images.json"
+    images = json.loads(images_path.read_text(encoding="utf-8")) if images_path.exists() else {"photos": []}
+
+    record = {
+        "run_id": run_id,
+        "source": source,
+        "result_source": result_source,
+        "created_at": entry.get("created_at"),
+        "status": entry.get("status"),
+        "originals": originals,
+        "images": images.get("photos") or [],
+        "excluded_images": images.get("excluded") or [],
+    }
+    (run_dir / "record.json").write_text(
+        json.dumps(record, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return record
+
+
+def warm_run(
+    storage: Any,
+    run_id: str,
+    source: str = "workflow",
+    result_source: Optional[str] = None,
+) -> None:
+    """Pre-convert PDFs, compute locations, generate thumbnails and images."""
+    run_dir = storage.base / run_id
+    if not run_dir.exists() or not storage.get(run_id):
+        return
+    storage.update(run_id, documents_ready="warming", warm_error=None)
+    errors: List[str] = []
+    try:
+        for doc in list_documents(run_dir):
+            if not run_dir.exists() or not storage.get(run_id):
+                return
+            if doc.get("role") == "proposal":
+                continue
+            role = doc.get("role")
+            index = int(doc.get("index") or 1)
+            try:
+                prepare_document(run_dir, role, index)
+                generate_thumbnails(run_dir, role, index)
+            except Exception as exc:
+                errors.append(f"{role}#{index}: {type(exc).__name__}: {exc}")
+
+        if not run_dir.exists() or not storage.get(run_id):
+            return
+        final: Dict[str, Any] = {}
+        final_path = run_dir / "final.json"
+        if final_path.exists():
+            try:
+                final = json.loads(final_path.read_text(encoding="utf-8"))
+            except Exception:
+                final = {}
+        extract_images(run_dir, final)
+        write_record(storage, run_id, source, result_source)
+        if not run_dir.exists() or not storage.get(run_id):
+            return
+        storage.update(
+            run_id,
+            documents_ready="ready" if not errors else "partial",
+            warm_error="; ".join(errors)[:1000] if errors else None,
+        )
+    except Exception as exc:
+        if run_dir.exists() and storage.get(run_id):
+            storage.update(
+                run_id,
+                documents_ready="failed",
+                warm_error=f"{type(exc).__name__}: {exc}",
+            )

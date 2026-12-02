@@ -144,6 +144,11 @@ class JobManager:
                 files=[d.get("filename") for d in docs],
                 detail=f"parsed OK — {result.get('findings', 0)} findings",
             )
+            threading.Thread(
+                target=documents.warm_run,
+                args=(self.storage, run_id, "workflow", None),
+                daemon=True,
+            ).start()
 
         except Exception as exc:
             err_str = f"{type(exc).__name__}: {str(exc)[:800]}"

@@ -191,23 +191,17 @@
       </div>
     </details>
 
-    <div class="desk">
-      <aside class="index-panel">
-        <div class="index-head">
-          <h3>Findings</h3>
-          <select id="finding-filter" class="select-line">
-            <option value="all">All</option>
-            <option value="error">Errors</option>
-            <option value="warning">Warnings</option>
-          </select>
-        </div>
-        <ul id="findings-list" class="finding-index"></ul>
-      </aside>
+    <div id="desk-tabs" class="desk-tabs">
+      <button id="tab-document" class="desk-tab is-active" type="button">Document</button>
+      <button id="tab-findings" class="desk-tab" type="button">Findings</button>
+      <button id="tab-detail" class="desk-tab" type="button">Detail</button>
+    </div>
 
+    <div class="desk">
       <section class="viewer">
         <div id="doc-tabs" class="doc-tabs"></div>
 
-        <div class="folio">
+        <div id="folio" class="folio">
           <button id="prev-page" class="folio-btn" type="button" title="Previous page">‹</button>
           <span class="folio-page">
             <input id="page-input" class="page-input mono" type="number" min="1" value="1"/>
@@ -225,7 +219,7 @@
           <button id="next-page" class="folio-btn" type="button" title="Next page">›</button>
         </div>
 
-        <div class="viewer-body">
+        <div id="document-view" class="viewer-body">
           <aside id="thumb-strip" class="thumb-strip"></aside>
           <div id="pdf-stage" class="pdf-stage">
             <div id="viewer-empty" class="empty-state">Choose a finding to open its document.</div>
@@ -236,7 +230,26 @@
             <div id="viewer-status" class="viewer-status hidden"></div>
           </div>
         </div>
+
+        <div id="image-evidence" class="image-evidence hidden">
+          <div class="image-evidence-head">
+            <span id="image-summary" class="muted"></span>
+          </div>
+          <div id="image-list" class="image-list"></div>
+        </div>
       </section>
+
+      <aside class="index-panel">
+        <div class="index-head">
+          <h3>Findings</h3>
+          <select id="finding-filter" class="select-line">
+            <option value="all">All</option>
+            <option value="error">Errors</option>
+            <option value="warning">Warnings</option>
+          </select>
+        </div>
+        <ul id="findings-list" class="finding-index"></ul>
+      </aside>
 
       <aside class="evidence-panel">
         <div id="finding-detail" class="evidence-body"></div>

@@ -36,6 +36,9 @@ const state = {
   selected: null,
   filter: 'all',
   activeDoc: null,
+  activeView: 'document',
+  images: null,
+  mobileTab: 'document',
   preps: {},
   prepPromises: {},
   pdfs: {},
@@ -56,7 +59,7 @@ const state = {
 const DOC_LABELS = {
   report_final: 'Current report',
   supporting_doc: 'Supporting document',
-  proposal: 'Proposal',
+  proposal: 'Proposal (reference)',
   history: 'Previous report',
 };
 
@@ -135,6 +138,43 @@ function showView(name) {
   $('#progress-view').classList.toggle('hidden', name !== 'progress');
   $('#result-view').classList.toggle('hidden', name !== 'result');
 }
+
+const MOBILE_BREAKPOINT = 1100;
+
+function isMobile() {
+  return window.innerWidth <= MOBILE_BREAKPOINT;
+}
+
+function setMobileTab(tab) {
+  state.mobileTab = tab;
+  updateMobileTabs();
+}
+
+function updateMobileTabs() {
+  const mobile = isMobile();
+  const tabs = $('#desk-tabs');
+  if (!tabs) return;
+  tabs.classList.toggle('hidden', !mobile);
+  tabs.classList.toggle('desk-tabs', true);
+
+  const panels = {
+    document: $('.viewer'),
+    findings: $('.index-panel'),
+    detail: $('.evidence-panel'),
+  };
+  for (const [key, panel] of Object.entries(panels)) {
+    if (!panel) continue;
+    panel.classList.toggle('mobile-hidden', mobile && state.mobileTab !== key);
+  }
+  ['document', 'findings', 'detail'].forEach((key) => {
+    const button = $(`#tab-${key}`);
+    if (button) button.classList.toggle('is-active', state.mobileTab === key);
+  });
+}
+
+$('#tab-document').addEventListener('click', () => setMobileTab('document'));
+$('#tab-findings').addEventListener('click', () => setMobileTab('findings'));
+$('#tab-detail').addEventListener('click', () => setMobileTab('detail'));
 
 function showViewerStatus(message, sticky = false) {
   const el = $('#viewer-status');
@@ -522,8 +562,12 @@ async function openRun(runId, findingIndex = null) {
   state.selected = null;
   state.highlight = null;
   state.activeDoc = null;
+  state.activeView = 'document';
+  state.images = null;
+  state.mobileTab = 'document';
 
   renderRuns();
+  updateMobileTabs();
 
   if (['pending', 'uploading', 'running', 'parsing'].includes(data.status)) {
     state.elapsedT0 = Date.now() - (Number(data.elapsed_sec) || 0) * 1000;
@@ -540,6 +584,8 @@ async function openRun(runId, findingIndex = null) {
   renderFindings();
   prefetchFindingPreps();
   updateThumbsVisibility();
+  updateMobileTabs();
+  loadImages();
 
   if (state.findings.length) {
     const wanted = findingIndex == null ? null : Number(findingIndex);
@@ -705,9 +751,11 @@ function renderFindings() {
     html += `<li class="finding-group">${esc(DOC_LABELS[role] || 'Other')}</li>`;
     for (const f of items) {
       const loc = locationFor(f);
-      const page = loc?.page
-        ? (loc.status === 'approximate' ? `p. ${loc.page} approx` : `p. ${loc.page}`)
-        : 'not located';
+      const page = role === 'proposal'
+        ? 'hidden'
+        : (loc?.page
+          ? (loc.status === 'approximate' ? `p. ${loc.page} approx` : `p. ${loc.page}`)
+          : 'not located');
       const active = state.selected === f._index ? ' is-active' : '';
       const sev = `sev-${esc(f.severity || 'warning')}`;
       const sevLabel = f.severity === 'error' ? 'Error' : 'Warning';
@@ -741,9 +789,15 @@ $('#finding-filter').addEventListener('change', () => {
 
 function locationFor(finding) {
   if (!finding) return null;
-  const key = prepKeyForFinding(finding);
-  if (!key) return null;
-  const prep = state.preps[key];
+  const ev = (finding.evidence || [])[0];
+  return locationForRole(finding, roleFromFile(ev?.file));
+}
+
+function locationForRole(finding, role) {
+  if (!finding || !role) return null;
+  const doc = docForRole(role);
+  if (!doc) return null;
+  const prep = state.preps[docKey(role, doc.index || 1)];
   return (prep?.findings || []).find((x) => x.finding_index === finding._index) || null;
 }
 
@@ -758,7 +812,7 @@ function prefetchFindingPreps() {
   const seen = new Set();
   for (const finding of state.findings) {
     const role = roleFromFile((finding.evidence || [])[0]?.file);
-    if (!role || seen.has(role)) continue;
+    if (!role || role === 'proposal' || seen.has(role)) continue;
     const doc = docForRole(role);
     if (!doc) continue;
     seen.add(role);
@@ -783,6 +837,10 @@ async function ensurePrep(role, index = 1) {
     if (state.activeDoc && docKey(role, index) === docKey(state.activeDoc.role, state.activeDoc.index)) {
       buildThumbnails();
     }
+    if (state.selected != null) {
+      const current = findingByIndex(state.selected);
+      if (current) renderDetail(current, locationFor(current));
+    }
     return state.preps[key];
   })();
 
@@ -796,6 +854,7 @@ async function ensurePrep(role, index = 1) {
 async function selectFinding(index) {
   state.selected = index;
   renderFindings();
+  if (isMobile()) setMobileTab('document');
   const finding = findingByIndex(index);
   if (!finding) return;
 
@@ -803,7 +862,15 @@ async function selectFinding(index) {
   const role = roleFromFile(ev?.file);
   const doc = docForRole(role);
 
+  if (role === 'proposal') {
+    showDocumentView();
+    renderDetail(finding, null, 'Proposal page hidden');
+    showViewerStatus('Proposal pages are hidden; this finding comes from the contract reference.', true);
+    return;
+  }
+
   if (!doc) {
+    showDocumentView();
     renderDetail(finding, null, 'No stored document');
     showViewerStatus('Original document is not stored for this run.', true);
     return;
@@ -858,7 +925,7 @@ function renderDetail(finding, loc, loadingText) {
   const sev = finding.severity === 'error' ? 'sev-error' : 'sev-warning';
   const sevLabel = finding.severity === 'error' ? 'Error' : 'Warning';
 
-  let pageText = 'not located';
+  let pageText = role === 'proposal' ? 'proposal page hidden' : 'not located';
   if (loadingText && !loc) {
     pageText = loadingText;
   } else if (loc?.page && loc.status === 'found') {
@@ -867,17 +934,33 @@ function renderDetail(finding, loc, loadingText) {
     pageText = `p. ${loc.page} — approximate`;
   }
 
-  const evidence = (finding.evidence || []).map((ev) => {
+  const evidence = (finding.evidence || []).map((ev, i) => {
     const evRole = roleFromFile(ev.file);
+    const doc = docForRole(evRole);
+    const evIndex = doc?.index || 1;
+    const evLoc = locationForRole(finding, evRole);
+    const page = evRole === 'proposal'
+      ? 'page hidden'
+      : (evLoc?.page ? `p. ${evLoc.page}` : 'page not located');
     const pageStatus = friendlyStatus(ev.page_status);
     const sectionStatus = friendlyStatus(ev.section_status);
-    return `<div class="citation">
+    return `<button type="button" class="citation${i === 0 ? ' is-active' : ''}"
+      data-evidence-role="${esc(evRole)}" data-evidence-index="${evIndex}">
       <span class="citation-file">${esc(DOC_LABELS[evRole] || ev.file || 'Document')}</span>
       <span class="citation-section">${esc(ev.section || 'Section not specified')}</span>
-      <span class="citation-status">${esc(pageStatus)}${pageStatus && sectionStatus ? ' / ' : ''}${esc(sectionStatus)}</span>
-    </div>`;
+      <span class="citation-status">${esc(page)} · ${esc(pageStatus)}${pageStatus && sectionStatus ? ' / ' : ''}${esc(sectionStatus)}</span>
+    </button>`;
   }).join('');
 
+  const assessment = (
+    finding.assessment && typeof finding.assessment === 'object'
+      ? Object.entries(finding.assessment)
+      : []
+  ).map(([key, value]) => `<tr><td>${esc(String(key).replace(/_/g, ' '))}</td><td>${esc(String(value))}</td></tr>`).join('');
+
+  const quote = finding.quote || finding.comparison_quote || '';
+  const action = finding.action || '';
+  const corrective = finding.corrective_action || '';
   const actions = [];
   if (loc?.page) {
     actions.push(`<button type="button" class="text-action" data-open-page="${loc.page}">Open page</button>`);
@@ -893,58 +976,259 @@ function renderDetail(finding, loc, loadingText) {
       <span class="evidence-sev ${sev}">${esc(sevLabel)}</span>
       <span class="evidence-page">${esc(pageText)}</span>
     </div>
-    <p class="evidence-message">${esc(finding.message || '')}</p>
+
+    <div class="failure-reason">
+      <div class="failure-label">Failed reason</div>
+      <div class="failure-text">${esc(finding.message || '—')}</div>
+    </div>
+
     <dl class="evidence-fields">
       <div><dt>Expected</dt><dd>${esc(finding.expected || '—')}</dd></div>
       <div><dt>Found</dt><dd>${esc(finding.found || '—')}</dd></div>
-      <div><dt>Action</dt><dd>${esc(finding.action || '—')}</dd></div>
       ${finding.period ? `<div><dt>Period</dt><dd>${esc(finding.period)}</dd></div>` : ''}
       ${finding.subject ? `<div><dt>Subject</dt><dd>${esc(finding.subject)}</dd></div>` : ''}
     </dl>
+
+    ${assessment ? `<div class="evidence-cite"><h4>Assessment</h4><table class="assessment-table"><tbody>${assessment}</tbody></table></div>` : ''}
+    ${quote ? `<blockquote class="quote-block">${esc(quote)}</blockquote>` : ''}
+
+    ${(action || corrective) ? `<div class="action-block">
+      <div class="label">Action</div>
+      <div class="value">${esc(action || corrective)}</div>
+      ${corrective && corrective !== action ? `<div class="value" style="margin-top:6px">${esc(corrective)}</div>` : ''}
+    </div>` : ''}
+
     <div class="evidence-cite">
       <h4>Evidence</h4>
       ${evidence || '<p class="muted">No evidence recorded for this finding.</p>'}
     </div>
+
     ${actions.length ? `<div class="evidence-actions">${actions.join('')}</div>` : ''}
   `;
 
   el.querySelector('[data-open-page]')?.addEventListener('click', (ev) => {
     goToPage(Number(ev.currentTarget.dataset.openPage));
   });
+  el.querySelectorAll('.citation').forEach((button) => {
+    button.addEventListener('click', () => {
+      jumpToEvidence(finding, button.dataset.evidenceRole, Number(button.dataset.evidenceIndex) || 1);
+    });
+  });
+}
+
+async function jumpToEvidence(finding, role, index) {
+  if (role === 'proposal') {
+    showDocumentView();
+    showViewerStatus('Proposal pages are hidden; this finding comes from the contract reference.', true);
+    return;
+  }
+  const doc = docForRole(role);
+  if (!doc) {
+    showDocumentView();
+    showViewerStatus('That document is not stored for this run.', true);
+    return;
+  }
+  if (isMobile()) setMobileTab('document');
+  await openDocument(role, index);
+  const prep = await ensurePrep(role, index);
+  const loc = (prep.findings || []).find((x) => x.finding_index === finding._index) || null;
+  if (loc?.page) {
+    state.highlight = {
+      page: loc.page,
+      rects: loc.rects || [],
+      status: loc.status,
+      matchedBy: loc.matched_by,
+    };
+    await goToPage(loc.page);
+    showViewerStatus('');
+  } else {
+    state.highlight = null;
+    drawHighlights();
+    showViewerStatus('Section mapped, but its page could not be located in this document.', true);
+  }
+  renderDetail(finding, loc);
+  document.querySelectorAll('.citation').forEach((el) => el.classList.remove('is-active'));
+  document.querySelectorAll(
+    `.citation[data-evidence-role="${role}"][data-evidence-index="${index}"]`,
+  ).forEach((el) => el.classList.add('is-active'));
 }
 
 /* ══════════════════════════════════════════════════════════
    Document tabs / viewer
    ══════════════════════════════════════════════════════════ */
 
+function visibleDocuments() {
+  return state.documents.filter((doc) => doc.role !== 'proposal');
+}
+
+function imagePhotos() {
+  return state.images?.photos || [];
+}
+
 function renderDocTabs() {
   const tabs = $('#doc-tabs');
-  if (!state.documents.length) {
+  const docs = visibleDocuments();
+  const photos = imagePhotos();
+
+  if (!docs.length && !photos.length) {
     tabs.innerHTML = '<span class="empty-state">No stored documents.</span>';
     return;
   }
-  tabs.innerHTML = state.documents.map((doc) => {
-    const active = state.activeDoc &&
+
+  let html = '';
+  for (const doc of docs) {
+    const active = state.activeView === 'document' &&
+      state.activeDoc &&
       state.activeDoc.role === doc.role &&
       state.activeDoc.index === (doc.index || 1);
     const label = doc.role === 'history'
       ? `${DOC_LABELS.history} ${doc.index || 1}`
       : (DOC_LABELS[doc.role] || doc.role);
-    return `<button type="button" class="doc-tab${active ? ' is-active' : ''}"
+    html += `<button type="button" class="doc-tab${active ? ' is-active' : ''}"
       data-role="${esc(doc.role)}" data-index="${doc.index || 1}">${esc(label)}</button>`;
-  }).join('');
+  }
+  if (photos.length) {
+    const active = state.activeView === 'images';
+    html += `<button type="button" class="doc-tab${active ? ' is-active' : ''}"
+      data-view="images">Image evidence ${photos.length}</button>`;
+  }
+  tabs.innerHTML = html;
 }
 
 $('#doc-tabs').addEventListener('click', (ev) => {
   const tab = ev.target.closest('.doc-tab');
   if (!tab) return;
+  if (tab.dataset.view === 'images') {
+    showImageEvidence();
+    return;
+  }
+  showDocumentView();
   openDocument(tab.dataset.role, Number(tab.dataset.index) || 1);
 });
+
+async function loadImages() {
+  if (!state.runId) return;
+  try {
+    const resp = await fetch(`/api/runs/${state.runId}/images`);
+    if (!resp.ok) throw new Error(await resp.text());
+    state.images = await resp.json();
+  } catch (_) {
+    state.images = {photos: []};
+  }
+  renderDocTabs();
+  if (state.activeView === 'images') renderImages();
+}
+
+function showImageEvidence() {
+  state.activeView = 'images';
+  $('#folio').classList.add('hidden');
+  $('#document-view').classList.add('hidden');
+  $('#image-evidence').classList.remove('hidden');
+  renderDocTabs();
+  renderImages();
+  if (isMobile()) setMobileTab('document');
+}
+
+function showDocumentView() {
+  state.activeView = 'document';
+  $('#image-evidence').classList.add('hidden');
+  $('#folio').classList.remove('hidden');
+  $('#document-view').classList.remove('hidden');
+  renderDocTabs();
+}
+
+function renderImages() {
+  const list = $('#image-list');
+  const summary = $('#image-summary');
+  if (!list) return;
+  const photos = imagePhotos();
+  const excluded = state.images?.excluded || [];
+  const unrelated = photos.filter((p) => p.is_unrelated).length;
+
+  summary.textContent = photos.length
+    ? `${photos.length} images · ${unrelated} unrelated · ${excluded.length} excluded`
+    : 'No image evidence in this result.';
+
+  if (!photos.length) {
+    list.innerHTML = '<div class="empty-state">No image evidence in this result.</div>';
+    return;
+  }
+
+  list.innerHTML = photos.map((photo, i) => {
+    const source = String(photo.source || 'support');
+    const sourceLabel = DOC_LABELS[{
+      support: 'supporting_doc',
+      report: 'report_final',
+      history: 'history',
+    }[source]] || source;
+    const idx = Number(photo.source_index || photo.index || i + 1);
+    const kpi = photo.kpi_no != null
+      ? `KPI ${photo.kpi_no}${photo.kpi ? ` — ${esc(photo.kpi)}` : ''}`
+      : 'No KPI match';
+    const milestone = photo.milestone_no != null
+      ? `Milestone ${photo.milestone_no}${photo.milestone_activity ? ` — ${esc(photo.milestone_activity)}` : ''}`
+      : 'No milestone match';
+    const unrelatedText = photo.is_unrelated
+      ? '<div class="image-unrelated">Unrelated image — no KPI or milestone match</div>'
+      : '';
+    const imageUrl = photo.url || '';
+    const frame = imageUrl
+      ? `<img loading="lazy" decoding="async" src="${esc(imageUrl)}" alt="Evidence image ${idx}">`
+      : `<div class="image-fallback">Image not extracted<br>${esc(photo.file_id || 'file unavailable')}</div>`;
+    const visible = [
+      ...(photo.visible_dates || []).map((v) => `Date: ${v}`),
+      ...(photo.visible_times || []).map((v) => `Time: ${v}`),
+      ...(photo.visible_locations || []).map((v) => `Location: ${v}`),
+    ];
+    const kpiMatch = photo.kpi_no == null ? 'not mapped' : (photo.match || '—');
+    const milestoneMatch = photo.milestone_no == null ? 'not mapped' : (photo.milestone_match || '—');
+    return `<article class="image-row">
+      <figure class="image-frame">
+        ${frame}
+        <figcaption class="image-no">Image ${idx} of ${photo.image_total || photos.length} · ${esc(sourceLabel)}</figcaption>
+      </figure>
+      <div class="image-desc">
+        <div class="image-kicker">${esc(photo.source_file_name || source)} · source order ${idx}</div>
+        <h3>${kpi}</h3>
+        <h4>${milestone}</h4>
+        ${unrelatedText}
+        <p class="image-shows">${esc(photo.shows || photo.description || 'No description.')}</p>
+        <dl class="image-meta">
+          <div><dt>KPI match</dt><dd>${esc(kpiMatch)}</dd></div>
+          <div><dt>Milestone match</dt><dd>${esc(milestoneMatch)}</dd></div>
+          <div><dt>Caption</dt><dd>${esc(photo.caption || '—')}</dd></div>
+          <div><dt>Section</dt><dd>${esc(photo.section || '—')}</dd></div>
+          <div><dt>Source order</dt><dd>${esc(photo.order_status || '—')}</dd></div>
+          <div><dt>Extraction</dt><dd>${esc(photo.extract_status || '—')}</dd></div>
+          ${visible.length ? `<div><dt>Visible on image</dt><dd>${esc(visible.join('; '))}</dd></div>` : ''}
+        </dl>
+      </div>
+    </article>`;
+  }).join('');
+
+  if (excluded.length) {
+    list.insertAdjacentHTML(
+      'beforeend',
+      `<div class="image-excluded">${excluded.length} excluded image(s), not mapped as evidence.</div>`,
+    );
+  }
+
+  $$('#image-list img').forEach((img) => {
+    img.addEventListener('error', () => {
+      const frame = img.parentElement;
+      img.remove();
+      const fallback = document.createElement('div');
+      fallback.className = 'image-fallback';
+      fallback.textContent = 'Image file unavailable';
+      frame.prepend(fallback);
+    });
+  });
+}
 
 async function openDocument(role, index = 1, targetPage = null) {
   const key = docKey(role, index);
   state.activeDoc = {role, index};
-  renderDocTabs();
+  showDocumentView();
 
   if (state.pdfKey !== key) {
     showViewerStatus('Preparing document…', true);
@@ -1064,18 +1348,17 @@ function updateThumbsVisibility() {
   $('.viewer-body').classList.toggle('thumbs-hidden', !state.thumbsVisible);
 }
 
-/* ── Thumbnails ─────────────────────────────────────────── */
+/* ── Thumbnails ────────────────────────────────────────── */
 
 function buildThumbnails() {
   const strip = $('#thumb-strip');
   if (!strip) return;
   strip.innerHTML = '';
-  if (state.thumbObserver) state.thumbObserver.disconnect();
-  if (!state.pdfDoc) return;
+  if (!state.pdfDoc || !state.activeDoc) return;
 
-  const prep = state.activeDoc
-    ? state.preps[docKey(state.activeDoc.role, state.activeDoc.index)] || null
-    : null;
+  const role = state.activeDoc.role;
+  const index = state.activeDoc.index || 1;
+  const prep = state.preps[docKey(role, index)] || null;
   const findingPages = new Map();
   for (const loc of prep?.findings || []) {
     if (!loc.page) continue;
@@ -1085,21 +1368,25 @@ function buildThumbnails() {
     findingPages.set(loc.page, prev);
   }
 
-  state.thumbObserver = new IntersectionObserver((entries, observer) => {
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      observer.unobserve(entry.target);
-      renderThumb(entry.target);
-    }
-  }, {root: strip, rootMargin: '120px'});
-
   for (let n = 1; n <= state.pages; n += 1) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'thumb-btn';
     btn.dataset.page = String(n);
-    const canvas = document.createElement('canvas');
-    btn.appendChild(canvas);
+
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.src = `/api/runs/${state.runId}/documents/${role}/thumbnails/${n}?index=${index}`;
+    img.addEventListener('error', () => {
+      if (!img.isConnected) return;
+      img.remove();
+      const canvas = document.createElement('canvas');
+      btn.prepend(canvas);
+      renderThumb(btn);
+    });
+    btn.appendChild(img);
+
     const num = document.createElement('span');
     num.className = 'thumb-num';
     num.textContent = String(n);
@@ -1113,7 +1400,6 @@ function buildThumbnails() {
     }
     btn.addEventListener('click', () => goToPage(n));
     strip.appendChild(btn);
-    state.thumbObserver.observe(btn);
   }
   updateThumbCurrent();
 }
@@ -1169,6 +1455,9 @@ function resetToUpload() {
   state.highlight = null;
   state.page = 1;
   state.pages = 0;
+  state.activeView = 'document';
+  state.images = null;
+  state.mobileTab = 'document';
 
   for (const key of Object.keys(FILES)) FILES[key] = [];
   Object.keys(FILES).forEach(renderCard);
@@ -1228,6 +1517,7 @@ let resizeTimer = null;
 window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
+    updateMobileTabs();
     if (!$('#result-view').classList.contains('hidden') && state.pdfDoc && state.zoom === 'fit') {
       renderPage(state.page);
     }
@@ -1261,6 +1551,7 @@ function checkStylesheet() {
 checkStylesheet();
 refreshDifyStatus();
 updateThumbsVisibility();
+updateMobileTabs();
 setMode('workflow');
 loadRuns().then(() => {
   const params = new URLSearchParams(window.location.search);
