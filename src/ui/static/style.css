@@ -258,7 +258,7 @@ a { color: inherit; }
   font-family: var(--mono); font-size: 11px; color: var(--ink-2);
 }
 
-/* ── Case head / verdict ────────────────────────────────── */
+/* ── Case head ──────────────────────────────────────────── */
 .case-head {
   display: flex; align-items: flex-end; justify-content: space-between;
   gap: 24px; padding-bottom: 12px;
@@ -279,18 +279,6 @@ a { color: inherit; }
   display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 14px;
   font-size: 11px; color: var(--ink-2);
 }
-.examiner-stamp {
-  display: inline-block;
-  border: 2px solid var(--signal);
-  color: var(--signal);
-  padding: 4px 10px;
-  font-size: 12px; font-weight: 700;
-  letter-spacing: .14em; text-transform: uppercase;
-  transform: rotate(-1.5deg);
-  white-space: nowrap;
-}
-.examiner-stamp.pass { border-color: var(--pass); color: var(--pass); }
-.examiner-stamp.hold { border-color: var(--caution); color: var(--caution); }
 #new-analysis { white-space: nowrap; }
 
 /* ── Cover sheet / summary ──────────────────────────────── */
@@ -672,7 +660,6 @@ body { font-size: 16px; }
 .case-id { font-size: 22px; }
 .case-when { font-size: 14px; }
 .case-meta { font-size: 12px; }
-.examiner-stamp { font-size: 13px; }
 .cover-title { font-size: 14px; }
 .cover-toggle { font-size: 12px; }
 .reading { font-size: 16.5px; }

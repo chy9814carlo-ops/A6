@@ -613,25 +613,14 @@ function renderResultHeader(data) {
     `<span class="case-id">${esc(run)}</span>` +
     `<span class="case-when">${esc(when)}</span>`;
 
-  const overall = state.final?.overall || {};
-  const verdict = overall.report_status || data.status || 'Unknown';
-  const lower = String(verdict).toLowerCase();
-  const stampClass = (lower.includes('pass') || lower === 'completed')
-    ? 'pass'
-    : (lower.includes('fail') || lower.includes('reject') ? 'fail' : 'hold');
-
   const meta = [];
-  if (overall.disbursement_recommendation) {
-    meta.push(`<span>${esc(overall.disbursement_recommendation)}</span>`);
-  }
   meta.push(`<span>${state.findings.length} finding${state.findings.length === 1 ? '' : 's'}</span>`);
   if (state.documents.length) {
     meta.push(`<span>${state.documents.length} document${state.documents.length === 1 ? '' : 's'}</span>`);
   }
 
   $('#overall-badges').innerHTML =
-    `<div class="case-meta">${meta.join('')}</div>` +
-    `<span class="examiner-stamp ${stampClass}">${esc(verdict)}</span>`;
+    `<div class="case-meta">${meta.join('')}</div>`;
 }
 
 function renderSummary(data) {
