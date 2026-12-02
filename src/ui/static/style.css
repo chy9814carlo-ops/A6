@@ -299,17 +299,13 @@ a { color: inherit; }
   border: 1px solid var(--rule); border-top: 0;
 }
 .cover-sheet > summary {
-  display: grid; grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 16px; align-items: baseline;
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 16px;
   padding: 12px 18px;
   cursor: pointer; list-style: none;
 }
 .cover-sheet > summary::-webkit-details-marker { display: none; }
 .cover-title { font-size: 13px; font-weight: 700; }
-.cover-preview {
-  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-family: var(--serif); font-size: 13px; color: var(--ink-2);
-}
 .cover-toggle {
   font-family: var(--mono); font-size: 10px; color: var(--ink-2);
   border-bottom: 1px solid var(--rule-dark);
@@ -678,7 +674,6 @@ body { font-size: 16px; }
 .case-meta { font-size: 12px; }
 .examiner-stamp { font-size: 13px; }
 .cover-title { font-size: 14px; }
-.cover-preview { font-size: 14px; }
 .cover-toggle { font-size: 12px; }
 .reading { font-size: 16.5px; }
 .cover-tables h3 { font-size: 12px; }
@@ -764,8 +759,6 @@ body { font-size: 16px; }
   .image-frame img { max-height: 220px; }
   .desk-tabs { gap: 14px; }
   .case-title { font-size: 22px; }
-  .cover-sheet > summary { grid-template-columns: 1fr auto; }
-  .cover-preview { grid-column: 1 / -1; white-space: normal; }
 }
 @media (prefers-reduced-motion: reduce) {
   .view { animation: none; }

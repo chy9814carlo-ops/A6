@@ -637,10 +637,6 @@ function renderResultHeader(data) {
 function renderSummary(data) {
   const final = state.final;
   const iso = final?.data?.iso_output?.value || final?.iso_output?.value || '';
-  const preview = String(
-    iso || (final?.summary_lines || [])[0] || (final ? '' : 'No ISO summary in this output.'),
-  ).replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
-  $('#summary-preview').textContent = preview.slice(0, 180);
 
   if (iso) {
     $('#iso-output').innerHTML = renderMarkdown(iso);
@@ -1466,7 +1462,6 @@ function resetToUpload() {
   $('#findings-list').innerHTML = '';
   $('#finding-detail').innerHTML = '<div class="empty-state">Choose a finding to read its evidence.</div>';
   $('#iso-output').innerHTML = '';
-  $('#summary-preview').textContent = '';
   $('#kpi-summary').innerHTML = '';
   $('#milestone-summary').innerHTML = '';
   $('#not-verified').innerHTML = '';
