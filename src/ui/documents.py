@@ -48,7 +48,7 @@ _SECTION_FALLBACKS = {
 
 _convert_lock = threading.Lock()
 
-PREP_VERSION = 8
+PREP_VERSION = 9
 _VALUE_RE = re.compile(
     r"https?://\S+"
     r"|\d+(?:\.\d+)?%"
