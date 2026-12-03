@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import unicodedata
 import uuid
 import zipfile
 from pathlib import Path
@@ -47,7 +48,7 @@ _SECTION_FALLBACKS = {
 
 _convert_lock = threading.Lock()
 
-PREP_VERSION = 5
+PREP_VERSION = 8
 _VALUE_RE = re.compile(
     r"https?://\S+"
     r"|\d+(?:\.\d+)?%"
@@ -258,7 +259,8 @@ def ensure_pdf(run_dir: Path, role: str, index: int = 1) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _norm(text: str) -> str:
-    text = re.sub(r"\s+", " ", str(text or "")).strip().casefold()
+    text = unicodedata.normalize("NFKC", str(text or ""))
+    text = re.sub(r"\s+", " ", text).strip().casefold()
     return text.strip(" .:;·—-–")
 
 
@@ -268,10 +270,10 @@ def _compact(text: str) -> str:
 
 def _page_lines(page: pymupdf.Page) -> List[Dict[str, Any]]:
     lines: List[Dict[str, Any]] = []
-    for block in page.get_text("dict").get("blocks", []):
+    for block_index, block in enumerate(page.get_text("dict").get("blocks", [])):
         if block.get("type") != 0:
             continue
-        for line in block.get("lines", []):
+        for line_index, line in enumerate(block.get("lines", [])):
             spans = line.get("spans") or []
             if not spans:
                 continue
@@ -291,6 +293,8 @@ def _page_lines(page: pymupdf.Page) -> List[Dict[str, Any]]:
                         or (int(s.get("flags") or 0) & 16)
                         for s in spans
                     ),
+                    "block": block_index,
+                    "line": line_index,
                 }
             )
     return lines
@@ -307,6 +311,411 @@ def _subject_name(subject: Any) -> Optional[str]:
     if ":" in text:
         text = text.split(":", 1)[1].strip()
     return text.strip("()'\" ") or None
+
+
+_SENTENCE_END_RE = re.compile(r"[.!?。！？；;]\s*$")
+_CLOSING_BOUNDARY_RE = re.compile(r"[)）:：]\s*$")
+_LINE_BREAK_HYPHEN_RE = re.compile(r"[-\u2010\u2011\u2012\u2013]\s*$")
+_BULLET_START_RE = re.compile(
+    r"^\s*(?:[•●○◦▪▫‣⁃*]|[\uf06c\uf0b7\uf0a7]|[-–—]\s|\(?\d+[.)]\s)"
+)
+
+
+def _same_text_flow(previous: Dict[str, Any], line: Dict[str, Any]) -> bool:
+    """Conservative check that two PDF lines belong to the same cell/paragraph."""
+    px0, py0, px1, py1 = previous["bbox"]
+    x0, y0, x1, y1 = line["bbox"]
+    prev_h = max(1.0, py1 - py0)
+    line_h = max(1.0, y1 - y0)
+    gap = y0 - py1
+    if gap > max(8.0, 1.8 * max(prev_h, line_h)):
+        return False
+    overlap = max(0.0, min(px1, x1) - max(px0, x0))
+    min_width = max(1.0, min(px1 - px0, x1 - x0))
+    if overlap >= 0.15 * min_width:
+        return True
+    return abs(x0 - px0) <= 0.25 * max(px1 - px0, x1 - x0)
+
+
+_INTERNAL_BULLET_RE = re.compile(r"\s*(?=[•●○◦▪▫‣⁃])")
+
+
+def _split_bullet_line(line: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Some extractors put several bullet records on one PDF line."""
+    text = str(line.get("text") or "")
+    parts = [
+        part.strip()
+        for part in _INTERNAL_BULLET_RE.split(text)
+        if part and part.strip()
+    ]
+    if len(parts) <= 1:
+        return [line]
+    rows = []
+    for part in parts:
+        copy = dict(line)
+        copy["text"] = part
+        copy["norm"] = _norm(part)
+        copy["compact"] = _compact(part)
+        rows.append(copy)
+    return rows
+
+
+def _sentence_from_lines(page_index: int, lines: List[Dict[str, Any]]) -> Dict[str, Any]:
+    texts: List[str] = []
+    for index, line in enumerate(lines):
+        text = str(line.get("text") or "").strip()
+        if index < len(lines) - 1 and _LINE_BREAK_HYPHEN_RE.search(text):
+            text = _LINE_BREAK_HYPHEN_RE.sub("", text)
+        if text:
+            texts.append(text)
+    text = re.sub(r"\s+", " ", " ".join(texts)).strip()
+    bbox = [
+        min(float(line["bbox"][0]) for line in lines),
+        min(float(line["bbox"][1]) for line in lines),
+        max(float(line["bbox"][2]) for line in lines),
+        max(float(line["bbox"][3]) for line in lines),
+    ]
+    return {
+        "page": page_index,
+        "lines": lines,
+        "text": text,
+        "norm": _norm(text),
+        "compact": _compact(text),
+        "bbox": bbox,
+        "blocks": {line.get("block") for line in lines},
+    }
+
+
+def _page_sentences(pages: List[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Group PDF lines into sentence-like units, keeping line bboxes for highlights."""
+    sentences: List[Dict[str, Any]] = []
+    for page_index, lines in enumerate(pages, 1):
+        expanded: List[Dict[str, Any]] = []
+        for line in lines:
+            expanded.extend(_split_bullet_line(line))
+        ordered = sorted(
+            expanded,
+            key=lambda item: (
+                round(float(item["bbox"][1]), 1),
+                float(item["bbox"][0]),
+            ),
+        )
+        current: List[Dict[str, Any]] = []
+        for line in ordered:
+            if current:
+                previous = current[-1]
+                if (
+                    not _same_text_flow(previous, line)
+                    or _SENTENCE_END_RE.search(str(previous.get("text") or ""))
+                    or _CLOSING_BOUNDARY_RE.search(str(previous.get("text") or ""))
+                    or abs(float(previous.get("size") or 0) - float(line.get("size") or 0)) > 2.0
+                    or _BULLET_START_RE.match(str(line.get("text") or ""))
+                ):
+                    sentences.append(_sentence_from_lines(page_index, current))
+                    current = []
+            current.append(line)
+        if current:
+            sentences.append(_sentence_from_lines(page_index, current))
+    return sentences
+
+
+def _location_terms(finding: Dict[str, Any], evidence: Dict[str, Any]) -> List[Tuple[str, str, int]]:
+    """Build search terms from the finding itself; no rule-id or value-format table."""
+    role = evidence_role(evidence.get("file"))
+    terms: List[Tuple[str, str, int]] = []
+    seen = set()
+    assessment = finding.get("assessment") if isinstance(finding.get("assessment"), dict) else {}
+
+    def add(term: Any, matched_by: str, priority: int, allow_bare: bool = False) -> None:
+        text = re.sub(r"\s+", " ", str(term or "")).strip()
+        if not text:
+            return
+        if len(text) > 400:
+            text = text[:400]
+        if re.fullmatch(r"\d{1,3}", text) and not allow_bare:
+            return
+        key = _norm(text)
+        if not key or key in seen:
+            return
+        seen.add(key)
+        terms.append((text, matched_by, priority))
+
+    # Future workflow enrichment: exact per-evidence quote/value/text.
+    for field in ("quote", "text", "value"):
+        add(evidence.get(field), "evidence_" + field, 100)
+
+    if role == "report_final":
+        add(assessment.get("report_text"), "assessment_text", 98)
+        add(assessment.get("report_quote"), "assessment_quote", 98)
+        add(finding.get("quote"), "quote", 95)
+        add(finding.get("expected"), "expected", 85)
+        add(assessment.get("report_value"), "assessment_value", 45, allow_bare=True)
+    elif role == "supporting_doc":
+        add(assessment.get("support_text"), "assessment_text", 98)
+        add(assessment.get("support_quote"), "assessment_quote", 98)
+        add(finding.get("comparison_quote"), "comparison_quote", 95)
+        add(finding.get("found"), "found", 85)
+        add(assessment.get("support_value"), "assessment_value", 45, allow_bare=True)
+    else:
+        add(finding.get("quote"), "quote", 95)
+        add(finding.get("comparison_quote"), "comparison_quote", 95)
+        add(finding.get("expected"), "expected", 80)
+        add(finding.get("found"), "found", 80)
+
+    add(finding.get("exact_quote"), "exact_quote", 95)
+
+    for field in ("expected", "found", "message", "quote", "comparison_quote"):
+        for match in _VALUE_RE.findall(str(finding.get(field) or "")):
+            add(match, "value", 55)
+
+    add(_subject_name(finding.get("subject")), "subject", 40)
+    add(evidence.get("section"), "section", 20)
+    key = str(evidence.get("section_key") or "").lower()
+    for keyword in _SECTION_FALLBACKS.get(key, []):
+        add(keyword, "fallback", 10)
+    return terms
+
+
+def _find_sentence(
+    sentences: List[Dict[str, Any]],
+    page_sizes: Dict[int, Tuple[float, float]],
+    term: str,
+    matched_by: str,
+    priority: int,
+) -> Optional[Dict[str, Any]]:
+    target = _norm(term)
+    target_compact = _compact(term)
+    if not target_compact:
+        return None
+    target_tokens = [
+        token
+        for token in re.split(r"[^0-9a-zA-Z\u4e00-\u9fff]+", target)
+        if token
+    ]
+    best: Optional[Dict[str, Any]] = None
+    for sentence in sentences:
+        score = 0.0
+        match_status = ""
+        if target and target in sentence["norm"]:
+            score, match_status = 100.0, "exact"
+        elif target_compact in sentence["compact"]:
+            score, match_status = 95.0, "compact"
+        elif target_tokens:
+            sent_tokens = [
+                token
+                for token in re.split(
+                    r"[^0-9a-zA-Z\u4e00-\u9fff]+", sentence["norm"]
+                )
+                if token
+            ]
+            position = -1
+            ordered = True
+            for token in target_tokens:
+                try:
+                    position = sent_tokens.index(token, position + 1)
+                except ValueError:
+                    ordered = False
+                    break
+            if ordered:
+                score = 60.0 + min(20.0, len(target_tokens) * 4.0)
+                match_status = "token"
+            elif len(target) >= 4:
+                from difflib import SequenceMatcher
+
+                ratio = SequenceMatcher(None, target, sentence["norm"]).ratio()
+                if ratio >= 0.82:
+                    score = 40.0 + ratio * 20.0
+                    match_status = "fuzzy"
+        if not score:
+            continue
+        if best is None or score > best["score"]:
+            best = {
+                "sentence": sentence,
+                "score": score,
+                "match_status": match_status,
+            }
+    if not best:
+        return None
+    sentence = best["sentence"]
+    page_w, page_h = page_sizes.get(sentence["page"], (595.0, 842.0))
+    rects = []
+    for line in sentence["lines"]:
+        x0, y0, x1, y1 = line["bbox"]
+        rects.append(
+            [
+                max(0.0, min(1.0, x0 / page_w)),
+                max(0.0, min(1.0, y0 / page_h)),
+                max(0.0, min(1.0, x1 / page_w)),
+                max(0.0, min(1.0, y1 / page_h)),
+            ]
+        )
+    return {
+        "status": "found",
+        "page": sentence["page"],
+        "rects": rects,
+        "text": sentence["text"],
+        "matched_text": sentence["text"],
+        "matched_by": matched_by,
+        "match_status": best["match_status"],
+        "highlight_mode": "sentence",
+        "term": term,
+        "priority": priority,
+        "score": best["score"],
+        "bbox": sentence["bbox"],
+        "lines": sentence["lines"],
+        "multi_line": len(sentence["lines"]) > 1,
+    }
+
+
+def _find_token_across_lines(
+    pages: List[List[Dict[str, Any]]],
+    page_sizes: Dict[int, Tuple[float, float]],
+    term: str,
+    matched_by: str,
+    priority: int,
+) -> Optional[Dict[str, Any]]:
+    """Fallback for terms split across lines, table cells or pages."""
+    target_tokens = [
+        _norm(token)
+        for token in re.split(r"[^0-9a-zA-Z\u4e00-\u9fff]+", str(term or ""))
+        if token
+    ]
+    if len(target_tokens) < 2:
+        return None
+    occurrences: List[Tuple[int, Dict[str, Any], str]] = []
+    for page_index, lines in enumerate(pages, 1):
+        for line in lines:
+            for token in re.findall(
+                r"[0-9a-zA-Z\u4e00-\u9fff]+", str(line.get("text") or "")
+            ):
+                occurrences.append((page_index, line, _norm(token)))
+    best: Optional[Dict[str, Any]] = None
+    for start, occurrence in enumerate(occurrences):
+        if occurrence[2] != target_tokens[0]:
+            continue
+        position = start
+        matched = [occurrence]
+        ok = True
+        for target in target_tokens[1:]:
+            found = None
+            for index in range(position + 1, min(len(occurrences), position + 40)):
+                if occurrences[index][2] == target:
+                    found = index
+                    break
+            if found is None:
+                ok = False
+                break
+            matched.append(occurrences[found])
+            position = found
+        if not ok:
+            continue
+        pages_hit = {item[0] for item in matched}
+        blocks_hit = {(item[0], item[1].get("block")) for item in matched}
+        score = 50.0 + min(20.0, len(target_tokens) * 3.0)
+        score -= 5.0 * (len(pages_hit) - 1)
+        if best is None or score > best["score"]:
+            best = {
+                "score": score,
+                "matched": matched,
+                "pages": pages_hit,
+                "blocks": blocks_hit,
+            }
+    if not best:
+        return None
+    page_counts: Dict[int, int] = {}
+    for page_index, _line, _token in best["matched"]:
+        page_counts[page_index] = page_counts.get(page_index, 0) + 1
+    page = max(page_counts, key=page_counts.get)
+    lines: List[Dict[str, Any]] = []
+    for page_index, line, _token in best["matched"]:
+        if page_index == page and line not in lines:
+            lines.append(line)
+    if not lines:
+        return None
+    page_w, page_h = page_sizes.get(page, (595.0, 842.0))
+    rects = []
+    for line in lines:
+        x0, y0, x1, y1 = line["bbox"]
+        rects.append(
+            [
+                max(0.0, min(1.0, x0 / page_w)),
+                max(0.0, min(1.0, y0 / page_h)),
+                max(0.0, min(1.0, x1 / page_w)),
+                max(0.0, min(1.0, y1 / page_h)),
+            ]
+        )
+    text = " ".join(str(line.get("text") or "") for line in lines).strip()
+    split_across_cells = len({item[1] for item in best["blocks"]}) > 1
+    if not split_across_cells:
+        for index in range(1, len(lines)):
+            if not _same_text_flow(lines[index - 1], lines[index]):
+                split_across_cells = True
+                break
+    return {
+        "status": "found",
+        "page": page,
+        "rects": rects,
+        "text": text,
+        "matched_text": text,
+        "matched_by": matched_by,
+        "match_status": "token",
+        "highlight_mode": "line",
+        "term": term,
+        "priority": priority,
+        "score": best["score"],
+        "bbox": [
+            min(float(line["bbox"][0]) for line in lines),
+            min(float(line["bbox"][1]) for line in lines),
+            max(float(line["bbox"][2]) for line in lines),
+            max(float(line["bbox"][3]) for line in lines),
+        ],
+        "lines": lines,
+        "multi_page": len(best["pages"]) > 1,
+        "split_across_cells": split_across_cells,
+    }
+
+
+def _refine_value_rects(
+    doc: pymupdf.Document,
+    location: Dict[str, Any],
+    term: str,
+) -> List[List[float]]:
+    page_number = int(location.get("page") or 0)
+    bbox = location.get("bbox")
+    if page_number < 1 or page_number > doc.page_count or not bbox:
+        return []
+    page = doc[page_number - 1]
+    clip = pymupdf.Rect(bbox)
+    variants = []
+    for value in (
+        term,
+        unicodedata.normalize("NFKC", term),
+        unicodedata.normalize("NFKC", term).replace(" ", ""),
+        unicodedata.normalize("NFKC", term).replace("=", "＝"),
+        unicodedata.normalize("NFKC", term).replace("＝", "="),
+    ):
+        value = str(value or "").strip()
+        if value and value not in variants:
+            variants.append(value)
+    rects: List[List[float]] = []
+    page_w, page_h = float(page.rect.width), float(page.rect.height)
+    for value in variants:
+        try:
+            hits = page.search_for(value, clip=clip)
+        except Exception:
+            hits = []
+        for hit in hits:
+            rect = [
+                max(0.0, min(1.0, hit.x0 / page_w)),
+                max(0.0, min(1.0, hit.y0 / page_h)),
+                max(0.0, min(1.0, hit.x1 / page_w)),
+                max(0.0, min(1.0, hit.y1 / page_h)),
+            ]
+            if rect not in rects:
+                rects.append(rect)
+        if rects:
+            break
+    return rects
 
 
 def _find_term(
@@ -392,30 +801,6 @@ def _find_term(
     }
 
 
-def _section_terms(finding: Dict[str, Any], ev: Dict[str, Any]) -> List[Tuple[str, str]]:
-    terms: List[Tuple[str, str]] = []
-    subject = _subject_name(finding.get("subject"))
-    if subject:
-        terms.append((subject, "subject"))
-
-    # Values in found / expected / message locate the actual evidence line
-    # better than a section label (the workflow often supplies a broad section).
-    for field in ("found", "expected", "message"):
-        text = str(finding.get(field) or "")
-        for match in _VALUE_RE.findall(text):
-            value = match.strip(" .,;:()[]{}")
-            if len(value) >= 2:
-                terms.append((value, "value"))
-
-    section = str(ev.get("section") or "").strip()
-    if section:
-        terms.append((section, "section"))
-    key = str(ev.get("section_key") or "").lower()
-    for keyword in _SECTION_FALLBACKS.get(key, []):
-        terms.append((keyword, "fallback"))
-    return list(dict.fromkeys(terms))
-
-
 def _event_like_page(pages: List[List[Dict[str, Any]]]) -> Optional[int]:
     """First page that looks like an event record (date / time / venue)."""
     for page_index, lines in enumerate(pages, 1):
@@ -428,21 +813,111 @@ def _event_like_page(pages: List[List[Dict[str, Any]]]) -> Optional[int]:
     return None
 
 
+def _line_location(
+    found: Dict[str, Any],
+    term: str,
+    matched_by: str,
+    priority: int,
+) -> Dict[str, Any]:
+    found = dict(found)
+    found.update(
+        {
+            "term": term,
+            "priority": priority,
+            "matched_text": found.get("text") or "",
+            "match_status": "section"
+            if matched_by in ("section", "fallback")
+            else "exact",
+            "highlight_mode": "line",
+            "multi_line": False,
+            "multi_page": False,
+            "split_across_cells": False,
+        }
+    )
+    return found
+
+
 def _locate_finding(
     pages: List[List[Dict[str, Any]]],
+    sentences: List[Dict[str, Any]],
     page_sizes: Dict[int, Tuple[float, float]],
     image_pages: List[int],
     finding: Dict[str, Any],
     evidence: List[Dict[str, Any]],
+    doc: Optional[pymupdf.Document] = None,
 ) -> Optional[Dict[str, Any]]:
-    best: Optional[Dict[str, Any]] = None
+    primary_candidates: List[Dict[str, Any]] = []
+    fallback_candidates: List[Dict[str, Any]] = []
+
     for ev in evidence:
-        for term, matched_by in _section_terms(finding, ev):
-            found = _find_term(pages, page_sizes, term, matched_by)
-            if found and (best is None or found.get("score", 0) > best.get("score", 0)):
-                best = found
-    if best:
-        best.pop("score", None)
+        terms = _location_terms(finding, ev)
+        primary = sorted(
+            [item for item in terms if item[2] >= 50],
+            key=lambda item: -item[2],
+        )
+        fallback = sorted(
+            [item for item in terms if item[2] < 50],
+            key=lambda item: -item[2],
+        )
+
+        for term, matched_by, priority in primary:
+            found = _find_sentence(sentences, page_sizes, term, matched_by, priority)
+            if not found:
+                line = _find_term(pages, page_sizes, term, matched_by)
+                found = _line_location(line, term, matched_by, priority) if line else None
+            if found:
+                primary_candidates.append(found)
+
+        if not primary_candidates:
+            for term, matched_by, priority in primary:
+                found = _find_token_across_lines(
+                    pages, page_sizes, term, matched_by, priority
+                )
+                if found:
+                    primary_candidates.append(found)
+
+        if primary_candidates:
+            continue
+
+        for term, matched_by, priority in fallback:
+            found = _find_sentence(sentences, page_sizes, term, matched_by, priority)
+            if not found:
+                line = _find_term(pages, page_sizes, term, matched_by)
+                found = _line_location(line, term, matched_by, priority) if line else None
+            if found:
+                fallback_candidates.append(found)
+
+    candidates = primary_candidates or fallback_candidates
+    if candidates:
+        best = max(
+            candidates,
+            key=lambda item: (
+                item.get("priority", 0),
+                item.get("score", 0),
+                len(item.get("rects") or []),
+            ),
+        )
+        if doc is not None and best.get("matched_by") in {
+            "expected",
+            "found",
+            "assessment_value",
+            "value",
+            "evidence_value",
+            "evidence_quote",
+            "evidence_text",
+            "quote",
+            "comparison_quote",
+            "exact_quote",
+            "assessment_text",
+            "assessment_quote",
+        }:
+            best["value_text"] = best.get("term") or ""
+            best["value_rects"] = _refine_value_rects(doc, best, best.get("term") or "")
+        else:
+            best["value_text"] = ""
+            best["value_rects"] = []
+        best["multi_page"] = bool(best.get("multi_page"))
+        best["split_across_cells"] = bool(best.get("split_across_cells"))
         return best
 
     keys = {str(ev.get("section_key") or "").lower() for ev in evidence}
@@ -456,7 +931,15 @@ def _locate_finding(
                 "page": page,
                 "rects": [],
                 "text": "",
+                "matched_text": "",
                 "matched_by": "event_page",
+                "match_status": "approximate",
+                "highlight_mode": "line",
+                "term": "",
+                "value_text": "",
+                "value_rects": [],
+                "multi_page": False,
+                "split_across_cells": False,
             }
 
     # Image-based evidence: point at the first page that contains images.
@@ -466,7 +949,15 @@ def _locate_finding(
             "page": image_pages[0],
             "rects": [],
             "text": "",
+            "matched_text": "",
             "matched_by": "images",
+            "match_status": "section",
+            "highlight_mode": "line",
+            "term": "",
+            "value_text": "",
+            "value_rects": [],
+            "multi_page": False,
+            "split_across_cells": False,
         }
 
     return {
@@ -474,7 +965,15 @@ def _locate_finding(
         "page": None,
         "rects": [],
         "text": "",
+        "matched_text": "",
         "matched_by": None,
+        "match_status": "not_found",
+        "highlight_mode": "line",
+        "term": "",
+        "value_text": "",
+        "value_rects": [],
+        "multi_page": False,
+        "split_across_cells": False,
     }
 
 
@@ -542,6 +1041,8 @@ def prepare_document(run_dir: Path, role: str, index: int = 1) -> Dict[str, Any]
             final = {}
 
     pdf_path = run_dir / entry["pdf"]
+    locations: List[Dict[str, Any]] = []
+    headings: List[Dict[str, Any]] = []
     with pymupdf.open(str(pdf_path)) as doc:
         page_sizes: Dict[int, Tuple[float, float]] = {}
         pages: List[List[Dict[str, Any]]] = []
@@ -553,24 +1054,46 @@ def prepare_document(run_dir: Path, role: str, index: int = 1) -> Dict[str, Any]
             if page.get_images(full=True):
                 image_pages.append(page_number)
 
-    locations: List[Dict[str, Any]] = []
-    for finding_index, finding in enumerate(final.get("findings") or []):
-        evidence = [
-            ev
-            for ev in (finding.get("evidence") or [])
-            if evidence_role(ev.get("file")) == role
-        ]
-        if not evidence:
-            continue
-        location = _locate_finding(pages, page_sizes, image_pages, finding, evidence)
-        locations.append(
-            {
-                "finding_index": finding_index,
-                "check": finding.get("check"),
-                "severity": finding.get("severity"),
-                **location,
-            }
-        )
+        sentences = _page_sentences(pages)
+        headings = _headings(pages)
+
+        for finding_index, finding in enumerate(final.get("findings") or []):
+            evidence = [
+                ev
+                for ev in (finding.get("evidence") or [])
+                if evidence_role(ev.get("file")) == role
+            ]
+            if not evidence:
+                continue
+            location = _locate_finding(
+                pages,
+                sentences,
+                page_sizes,
+                image_pages,
+                finding,
+                evidence,
+                doc,
+            )
+            locations.append(
+                {
+                    "finding_index": finding_index,
+                    "check": finding.get("check"),
+                    "severity": finding.get("severity"),
+                    **location,
+                    "match_status": location.get("match_status") or "not_found",
+                    "highlight_mode": location.get("highlight_mode") or "line",
+                    "matched_text": location.get("matched_text")
+                    or location.get("text")
+                    or "",
+                    "term": location.get("term") or "",
+                    "value_text": location.get("value_text") or "",
+                    "value_rects": location.get("value_rects") or [],
+                    "multi_page": bool(location.get("multi_page")),
+                    "split_across_cells": bool(
+                        location.get("split_across_cells")
+                    ),
+                }
+            )
 
     payload = {
         "role": role,
@@ -579,7 +1102,7 @@ def prepare_document(run_dir: Path, role: str, index: int = 1) -> Dict[str, Any]
         "status": entry.get("status"),
         "pages": entry.get("pages") or len(pages),
         "findings": locations,
-        "headings": _headings(pages),
+        "headings": headings,
     }
     prep_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False),

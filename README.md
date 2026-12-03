@@ -13,7 +13,9 @@ workflow, then reviewing findings page by page with section highlighting.
   thumbnails and independent scrolling inside a fixed-height document pane.
 - Result layout: document viewer on the left, Findings in the middle, finding
   detail on the right. Clicking a finding switches to the evidence document,
-  jumps to the page and highlights the evidence line.
+  jumps to the page and highlights the matched sentence. Wrapped/multi-line
+  sentences are highlighted line by line; the exact value gets a smaller inner
+  box. Approximate/section-only matches are labelled in the finding list.
 - Image evidence tab: images extracted from the source DOCX in document order,
   with KPI/milestone mapping, description on the right, and an explicit
   `Unrelated image` state when neither KPI nor milestone maps.
@@ -81,6 +83,12 @@ http://127.0.0.1:8000/?run=<run_id>
 http://127.0.0.1:8000/?run=<run_id>&finding=2
 ```
 
+## Tests
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
 ## Configuration (`A6/UI/.env`)
 
 ```env
@@ -101,11 +109,13 @@ SOFFICE_PATH=C:\Program Files\LibreOffice\program\soffice.com
    and stores `final.json`, `response.json`, `output.txt`, `result.json`.
 4. When a document is first opened, LibreOffice converts its DOCX to PDF
    (`--headless --convert-to pdf`) and the PDF is cached.
-5. PyMuPDF searches the PDF text for each finding's `subject`, `found` value and
-   evidence section, producing a page plus a normalized highlight rectangle.
-6. PDF.js renders the page; the evidence rectangle is drawn as an overlay.
-   If no match is found, the finding stays in the list and the UI shows the
-   mapped-but-unlocated state.
+5. PyMuPDF builds a page-level sentence index from the PDF lines, then searches
+   the finding's own quote/value/expected/found/assessment fields. It returns a
+   sentence highlight, a line/cell fallback, and an optional exact-value inner
+   box. Wrapped lines are merged into one sentence, including hyphenated breaks.
+6. PDF.js renders the page; the sentence rectangle is drawn as an overlay, with
+   a darker inner box for the exact value. If no match is found, the finding
+   stays in the list and the UI shows the mapped-but-unlocated state.
 
 Import mode skips steps 2–3: the uploaded result is saved as `final.json`,
 counts are computed, and the run is marked `source: "import"`. The exact

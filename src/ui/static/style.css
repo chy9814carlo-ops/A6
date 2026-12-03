@@ -483,6 +483,14 @@ a { color: inherit; }
 }
 .hl.approx { border-style: dashed; border-color: var(--caution); background: rgba(138, 90, 0, .10); }
 .hl.info { border-color: var(--ink); background: rgba(17, 26, 38, .06); }
+.hl.sentence { border-width: 2px; }
+.hl.line { border-style: dashed; }
+.hl.cell { border-style: dotted; }
+.hl.value {
+  border-width: 3px;
+  background: rgba(179, 38, 30, .20);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .65) inset;
+}
 .viewer-status {
   position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%);
   max-width: 86%; padding: 8px 12px;
@@ -608,6 +616,11 @@ a { color: inherit; }
 .citation-file { font-size: 13px; font-weight: 700; }
 .citation-section { display: block; font-family: var(--serif); font-size: 14px; color: var(--ink-2); }
 .citation-status { display: block; margin-top: 2px; font-family: var(--mono); font-size: 12px; color: var(--ink-2); }
+.citation-text {
+  display: block; margin-top: 3px;
+  font-family: var(--serif); font-size: 12px; line-height: 1.4;
+  color: var(--ink-2); overflow-wrap: anywhere;
+}
 .evidence-actions {
   display: flex; flex-wrap: wrap; gap: 16px;
   margin-top: 14px; padding-top: 10px;

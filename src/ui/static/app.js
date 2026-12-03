@@ -708,6 +708,32 @@ function renderMarkdown(md) {
    Findings
    ══════════════════════════════════════════════════════════ */
 
+function locKind(loc) {
+  if (!loc?.page) return 'not located';
+  const mode = loc.highlight_mode || (loc.match_status === 'section' ? 'section' : 'line');
+  const status = loc.match_status || loc.status || '';
+  if (mode === 'sentence') {
+    const base = (loc.value_rects || []).length ? 'sentence + value' : 'sentence';
+    if (status && status !== 'exact') return `${base} · ${status}`;
+    return base;
+  }
+  if (mode === 'value') return 'exact value';
+  if (mode === 'cell') return 'cell';
+  if (status === 'section') return 'section';
+  if (status === 'approximate') return 'approx';
+  if (status === 'fuzzy') return 'fuzzy';
+  if (status === 'token') return 'token';
+  if (status === 'compact') return 'compact';
+  if (status === 'exact') return 'exact';
+  return 'line';
+}
+
+function locLabel(loc) {
+  if (!loc?.page) return 'not located';
+  const extra = loc.multi_page ? ' · multi-page' : (loc.split_across_cells ? ' · cross-cell' : '');
+  return `p. ${loc.page} · ${locKind(loc)}${extra}`;
+}
+
 function renderFindings() {
   const list = $('#findings-list');
   if (!list) return;
@@ -736,11 +762,7 @@ function renderFindings() {
     html += `<li class="finding-group">${esc(DOC_LABELS[role] || 'Other')}</li>`;
     for (const f of items) {
       const loc = locationFor(f);
-      const page = role === 'proposal'
-        ? 'hidden'
-        : (loc?.page
-          ? (loc.status === 'approximate' ? `p. ${loc.page} approx` : `p. ${loc.page}`)
-          : 'not located');
+      const page = role === 'proposal' ? 'hidden' : locLabel(loc);
       const active = state.selected === f._index ? ' is-active' : '';
       const sev = `sev-${esc(f.severity || 'warning')}`;
       const sevLabel = f.severity === 'error' ? 'Error' : 'Warning';
@@ -871,8 +893,11 @@ async function selectFinding(index) {
     state.highlight = {
       page: loc.page,
       rects: loc.rects || [],
+      valueRects: loc.value_rects || [],
       status: loc.status,
       matchedBy: loc.matched_by,
+      matchStatus: loc.match_status,
+      highlightMode: loc.highlight_mode,
     };
     await goToPage(loc.page);
     if (loc.status === 'approximate') {
@@ -880,7 +905,7 @@ async function selectFinding(index) {
     } else if (!(loc.rects || []).length) {
       showViewerStatus(`Page ${loc.page} — ${loc.matched_by === 'images' ? 'image evidence' : 'section located'}`, true);
     } else {
-      showViewerStatus('');
+      showViewerStatus(`${locLabel(loc)}${loc.multi_line ? ' · multi-line' : ''}`, false);
     }
   } else {
     state.highlight = null;
@@ -913,10 +938,8 @@ function renderDetail(finding, loc, loadingText) {
   let pageText = role === 'proposal' ? 'proposal page hidden' : 'not located';
   if (loadingText && !loc) {
     pageText = loadingText;
-  } else if (loc?.page && loc.status === 'found') {
-    pageText = `p. ${loc.page}${inferred ? ' — inferred' : ''}`;
-  } else if (loc?.page && loc.status === 'approximate') {
-    pageText = `p. ${loc.page} — approximate`;
+  } else if (loc?.page) {
+    pageText = `${locLabel(loc)}${inferred ? ' — inferred' : ''}`;
   }
 
   const evidence = (finding.evidence || []).map((ev, i) => {
@@ -929,11 +952,15 @@ function renderDetail(finding, loc, loadingText) {
       : (evLoc?.page ? `p. ${evLoc.page}` : 'page not located');
     const pageStatus = friendlyStatus(ev.page_status);
     const sectionStatus = friendlyStatus(ev.section_status);
+    const evKind = evLoc?.page ? locKind(evLoc) : '';
+    const evText = String(evLoc?.matched_text || '').trim();
+    const evTextShort = evText.length > 160 ? `${evText.slice(0, 157)}…` : evText;
     return `<button type="button" class="citation${i === 0 ? ' is-active' : ''}"
       data-evidence-role="${esc(evRole)}" data-evidence-index="${evIndex}">
       <span class="citation-file">${esc(DOC_LABELS[evRole] || ev.file || 'Document')}</span>
       <span class="citation-section">${esc(ev.section || 'Section not specified')}</span>
-      <span class="citation-status">${esc(page)} · ${esc(pageStatus)}${pageStatus && sectionStatus ? ' / ' : ''}${esc(sectionStatus)}</span>
+      <span class="citation-status">${esc(page)}${evKind ? ` · ${esc(evKind)}` : ''} · ${esc(pageStatus)}${pageStatus && sectionStatus ? ' / ' : ''}${esc(sectionStatus)}</span>
+      ${evTextShort ? `<span class="citation-text">${esc(evTextShort)}</span>` : ''}
     </button>`;
   }).join('');
 
@@ -1021,11 +1048,14 @@ async function jumpToEvidence(finding, role, index) {
     state.highlight = {
       page: loc.page,
       rects: loc.rects || [],
+      valueRects: loc.value_rects || [],
       status: loc.status,
       matchedBy: loc.matched_by,
+      matchStatus: loc.match_status,
+      highlightMode: loc.highlight_mode,
     };
     await goToPage(loc.page);
-    showViewerStatus('');
+    showViewerStatus(`${locLabel(loc)}${loc.multi_line ? ' · multi-line' : ''}`, false);
   } else {
     state.highlight = null;
     drawHighlights();
@@ -1369,15 +1399,27 @@ function drawHighlights() {
   layer.innerHTML = '';
   const hl = state.highlight;
   if (!hl || hl.page !== state.page) return;
-  for (const rect of hl.rects || []) {
+
+  function drawRect(rect, extra) {
     const div = document.createElement('div');
-    div.className = 'hl' + (hl.status === 'approximate' ? ' approx' : '') +
-      (hl.matchedBy === 'images' ? ' info' : '');
+    div.className = 'hl' + (extra ? ` ${extra}` : '');
     div.style.left = `${rect[0] * 100}%`;
     div.style.top = `${rect[1] * 100}%`;
     div.style.width = `${Math.max(0.2, (rect[2] - rect[0]) * 100)}%`;
     div.style.height = `${Math.max(0.2, (rect[3] - rect[1]) * 100)}%`;
     layer.appendChild(div);
+  }
+
+  const baseClass = [
+    hl.highlightMode || 'line',
+    hl.status === 'approximate' ? 'approx' : '',
+    hl.matchedBy === 'images' ? 'info' : '',
+  ].filter(Boolean).join(' ');
+  for (const rect of hl.rects || []) {
+    drawRect(rect, baseClass);
+  }
+  for (const rect of hl.valueRects || []) {
+    drawRect(rect, 'value');
   }
 }
 
