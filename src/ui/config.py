@@ -7,8 +7,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-# Load .env next to this package (project root).
-_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+# Load .env from the project root (A6/UI/.env).
+_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 load_dotenv(_ENV_FILE, override=True)
 
 BASE_URL: str = os.environ.get("DIFY_BASE_URL", "http://localhost/v1")
