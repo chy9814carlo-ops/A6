@@ -1050,6 +1050,13 @@ function imagePhotos() {
   return state.images?.photos || [];
 }
 
+function imageInvalid(photo) {
+  const match = String(photo.image_match || '').toLowerCase();
+  return photo.image_valid === false
+    || photo.image_valid === 'false'
+    || match === 'no';
+}
+
 function renderDocTabs() {
   const tabs = $('#doc-tabs');
   const docs = visibleDocuments();
@@ -1128,10 +1135,26 @@ function renderImages() {
   if (!list) return;
   const photos = imagePhotos();
   const excluded = state.images?.excluded || [];
-  const unrelated = photos.filter((p) => p.is_unrelated).length;
+  const validityKnown = photos.some(
+    (p) => p.image_valid !== undefined || p.image_match != null,
+  );
+  const invalid = photos.filter(imageInvalid).length;
+  const unmapped = photos.filter(
+    (p) => p.kpi_no == null && p.milestone_no == null,
+  ).length;
+
+  const summaryParts = [`${photos.length} image${photos.length === 1 ? '' : 's'}`];
+  if (validityKnown) {
+    summaryParts.push(`${photos.length - invalid} valid`);
+    if (invalid) summaryParts.push(`${invalid} not event evidence`);
+  } else {
+    summaryParts.push(`${photos.filter((p) => p.is_unrelated).length} unrelated`);
+  }
+  if (unmapped) summaryParts.push(`${unmapped} unmapped`);
+  if (excluded.length) summaryParts.push(`${excluded.length} excluded`);
 
   summary.textContent = photos.length
-    ? `${photos.length} images · ${unrelated} unrelated · ${excluded.length} excluded`
+    ? summaryParts.join(' · ')
     : 'No image evidence in this result.';
 
   if (!photos.length) {
@@ -1153,9 +1176,35 @@ function renderImages() {
     const milestone = photo.milestone_no != null
       ? `Milestone ${photo.milestone_no}${photo.milestone_activity ? ` — ${esc(photo.milestone_activity)}` : ''}`
       : 'No milestone match';
-    const unrelatedText = photo.is_unrelated
-      ? '<div class="image-unrelated">Unrelated image — no KPI or milestone match</div>'
-      : '';
+    const human = (value) => String(value)
+      .replace(/_/g, ' ')
+      .replace(/\b\w/g, (char) => char.toUpperCase());
+    const bothUnmapped = photo.kpi_no == null && photo.milestone_no == null;
+    const invalidEvidence = imageInvalid(photo);
+    const reason = String(photo.image_match_reason || '').trim();
+    const photoType = String(photo.photo_type || '').replace(/_/g, ' ').trim();
+    let notice = '';
+    if (invalidEvidence) {
+      const nonEvidenceType = ['banner', 'poster', 'logo', 'graphic', 'icon']
+        .some((word) => photoType.toLowerCase().includes(word));
+      const title = photoType && nonEvidenceType
+        ? `Not event evidence — ${human(photoType)}`
+        : 'Not valid event evidence';
+      notice = `<div class="image-unrelated">
+        <div class="image-unrelated-title">${esc(title)}</div>
+        ${reason ? `<div class="image-unrelated-reason">${esc(reason)}</div>` : ''}
+      </div>`;
+    } else if (bothUnmapped) {
+      notice = `<div class="image-unrelated">
+        <div class="image-unrelated-title">Unrelated image — no KPI or milestone match</div>
+        ${reason ? `<div class="image-unrelated-reason">${esc(reason)}</div>` : ''}
+      </div>`;
+    } else if (photo.is_unrelated) {
+      notice = `<div class="image-unrelated">
+        <div class="image-unrelated-title">Unrelated image</div>
+        ${reason ? `<div class="image-unrelated-reason">${esc(reason)}</div>` : ''}
+      </div>`;
+    }
     const imageUrl = photo.url || '';
     const frame = imageUrl
       ? `<img loading="lazy" decoding="async" src="${esc(imageUrl)}" alt="Evidence image ${idx}">`
@@ -1165,8 +1214,34 @@ function renderImages() {
       ...(photo.visible_times || []).map((v) => `Time: ${v}`),
       ...(photo.visible_locations || []).map((v) => `Location: ${v}`),
     ];
-    const kpiMatch = photo.kpi_no == null ? 'not mapped' : (photo.match || '—');
-    const milestoneMatch = photo.milestone_no == null ? 'not mapped' : (photo.milestone_match || '—');
+    const kpiMatch = photo.kpi_no == null ? 'not mapped' : human(photo.match || '—');
+    const milestoneMatch = photo.milestone_no == null ? 'not mapped' : human(photo.milestone_match || '—');
+    const metaRows = [
+      `<div><dt>KPI match</dt><dd>${esc(kpiMatch)}</dd></div>`,
+      `<div><dt>Milestone match</dt><dd>${esc(milestoneMatch)}</dd></div>`,
+    ];
+    if (photo.photo_type) {
+      metaRows.push(`<div><dt>Photo type</dt><dd>${esc(human(photo.photo_type))}</dd></div>`);
+    }
+    if (photo.image_valid !== undefined && photo.image_valid !== null) {
+      metaRows.push(`<div><dt>Image valid</dt><dd>${photo.image_valid ? 'Yes' : 'No'}</dd></div>`);
+    }
+    if (photo.image_match) {
+      metaRows.push(`<div><dt>Image match</dt><dd>${esc(human(photo.image_match))}</dd></div>`);
+    }
+    if (photo.caption_match) {
+      metaRows.push(`<div><dt>Caption match</dt><dd>${esc(human(photo.caption_match))}</dd></div>`);
+    }
+    metaRows.push(`<div><dt>Caption</dt><dd>${esc(photo.caption || '—')}</dd></div>`);
+    metaRows.push(`<div><dt>Section</dt><dd>${esc(photo.section || '—')}</dd></div>`);
+    const mapping = photo.order_status || photo.mapping_reason;
+    if (mapping) {
+      metaRows.push(`<div><dt>Mapping</dt><dd>${esc(human(mapping))}</dd></div>`);
+    }
+    metaRows.push(`<div><dt>Extraction</dt><dd>${esc(photo.extract_status || '—')}</dd></div>`);
+    if (visible.length) {
+      metaRows.push(`<div><dt>Visible on image</dt><dd>${esc(visible.join('; '))}</dd></div>`);
+    }
     return `<article class="image-row">
       <figure class="image-frame">
         ${frame}
@@ -1176,17 +1251,9 @@ function renderImages() {
         <div class="image-kicker">${esc(photo.source_file_name || source)} · source order ${idx}</div>
         <h3>${kpi}</h3>
         <h4>${milestone}</h4>
-        ${unrelatedText}
+        ${notice}
         <p class="image-shows">${esc(photo.shows || photo.description || 'No description.')}</p>
-        <dl class="image-meta">
-          <div><dt>KPI match</dt><dd>${esc(kpiMatch)}</dd></div>
-          <div><dt>Milestone match</dt><dd>${esc(milestoneMatch)}</dd></div>
-          <div><dt>Caption</dt><dd>${esc(photo.caption || '—')}</dd></div>
-          <div><dt>Section</dt><dd>${esc(photo.section || '—')}</dd></div>
-          <div><dt>Source order</dt><dd>${esc(photo.order_status || '—')}</dd></div>
-          <div><dt>Extraction</dt><dd>${esc(photo.extract_status || '—')}</dd></div>
-          ${visible.length ? `<div><dt>Visible on image</dt><dd>${esc(visible.join('; '))}</dd></div>` : ''}
-        </dl>
+        <dl class="image-meta">${metaRows.join('')}</dl>
       </div>
     </article>`;
   }).join('');
