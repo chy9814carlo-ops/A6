@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -42,6 +43,13 @@ def _asset_version() -> str:
 
 _ACTIVE = {"pending", "uploading", "running", "parsing"}
 _DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_DIFY_ROLE = {
+    "report_final": "report",
+    "supporting_doc": "supporting",
+    "proposal": "proposal",
+    "history": "history",
+}
+_REQUEUE_LOCK = threading.Lock()
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -52,6 +60,42 @@ def _validate_docx(f: Optional[UploadFile], name: str) -> None:
 
 def _run_dir(run_id: str) -> Path:
     return storage.base / run_id
+
+
+def _start_workflow_run(
+    uploads: list[tuple[str, str, bytes, str]],
+    output_mode: str,
+    *,
+    request_uuid: str | None = None,
+    attempt: int = 1,
+    requeued_from: str | None = None,
+) -> tuple[str, str]:
+    """Create a run from stored uploads and submit it to the workflow."""
+    run_id = storage.new_run_id()
+    request_uuid = request_uuid or str(uuid.uuid4())
+    storage.create_run(
+        run_id,
+        request_uuid=request_uuid,
+        attempt=attempt,
+        requeued_from=requeued_from,
+    )
+    run_dir = _run_dir(run_id)
+
+    files: list[tuple[bytes, str]] = []
+    roles: list[str] = []
+    for role, filename, data, dify_role in uploads:
+        documents.save_upload(run_dir, role, filename, data)
+        files.append((data, filename))
+        roles.append(dify_role)
+
+    docs = documents.list_documents(run_dir)
+    storage.update(
+        run_id,
+        files=[d.get("filename") for d in docs],
+        doc_count=len(docs),
+    )
+    manager.submit(run_id, files, roles, output_mode)
+    return run_id, request_uuid
 
 
 # ── Routes ─────────────────────────────────────────────────────────
@@ -101,26 +145,8 @@ async def submit_run(
     if not uploads:
         raise HTTPException(400, "At least one file must be uploaded.")
 
-    run_id = storage.new_run_id()
-    storage.create_run(run_id)
-    run_dir = _run_dir(run_id)
-
-    files: list[tuple[bytes, str]] = []
-    roles: list[str] = []
-    for role, filename, data, dify_role in uploads:
-        documents.save_upload(run_dir, role, filename, data)
-        files.append((data, filename))
-        roles.append(dify_role)
-
-    docs = documents.list_documents(run_dir)
-    storage.update(
-        run_id,
-        files=[d.get("filename") for d in docs],
-        doc_count=len(docs),
-    )
-
-    manager.submit(run_id, files, roles, output_mode)
-    return {"run_id": run_id}
+    run_id, request_uuid = _start_workflow_run(uploads, output_mode)
+    return {"run_id": run_id, "request_uuid": request_uuid, "attempt": 1}
 
 
 @app.post("/api/runs/import")
@@ -180,7 +206,8 @@ async def import_run(
             uploads.append(("history", hist.filename, await hist.read()))
 
     run_id = storage.new_run_id()
-    storage.create_run(run_id)
+    request_uuid = str(uuid.uuid4())
+    storage.create_run(run_id, request_uuid=request_uuid, attempt=1)
     run_dir = _run_dir(run_id)
     for role, filename, data in uploads:
         documents.save_upload(run_dir, role, filename, data)
@@ -238,7 +265,7 @@ async def import_run(
         args=(storage, run_id, "import", result_file.filename),
         daemon=True,
     ).start()
-    return {"run_id": run_id}
+    return {"run_id": run_id, "request_uuid": request_uuid, "attempt": 1}
 
 
 @app.get("/api/runs/{run_id}")
@@ -430,6 +457,86 @@ async def cancel_run(run_id: str):
         storage.update(run_id, status="cancelled")
         return {"ok": True}
     return {"ok": False, "reason": f"cannot cancel a {status} run"}
+
+
+@app.post("/api/runs/{run_id}/requeue")
+async def requeue_run(run_id: str):
+    with _REQUEUE_LOCK:
+        info = storage.get(run_id)
+        if not info:
+            raise HTTPException(404, "Run not found.")
+
+        status = str(info.get("status") or "")
+        if status in _ACTIVE:
+            raise HTTPException(409, "Cannot requeue a run that is still active.")
+        if info.get("source") == "import":
+            raise HTTPException(400, "Imported results cannot be requeued.")
+
+        request_uuid = str(info.get("request_uuid") or "") or str(uuid.uuid4())
+        try:
+            attempt = int(info.get("attempt") or 1)
+        except (TypeError, ValueError):
+            attempt = 1
+
+        active = next(
+            (
+                entry for entry in storage.list_runs()
+                if entry.get("request_uuid") == request_uuid
+                and entry.get("status") in _ACTIVE
+            ),
+            None,
+        )
+        if active:
+            raise HTTPException(
+                409,
+                f"Request already has an active attempt: {active.get('run_id')}.",
+            )
+
+        attempts = [attempt]
+        for entry in storage.list_runs():
+            if entry.get("request_uuid") != request_uuid:
+                continue
+            try:
+                attempts.append(int(entry.get("attempt") or 1))
+            except (TypeError, ValueError):
+                pass
+        attempt = max(attempts)
+
+        run_dir = _run_dir(run_id)
+        docs = documents.list_documents(run_dir)
+        if not docs:
+            raise HTTPException(409, "No documents are stored for this run.")
+
+        uploads: list[tuple[str, str, bytes, str]] = []
+        for doc in docs:
+            role = str(doc.get("role") or "")
+            dify_role = _DIFY_ROLE.get(role)
+            if not dify_role:
+                continue
+            path = run_dir / str(doc.get("original") or "")
+            if not path.is_file():
+                raise HTTPException(
+                    409,
+                    f"Original document is missing: {doc.get('filename') or role}.",
+                )
+            uploads.append((
+                role,
+                str(doc.get("filename") or path.name),
+                path.read_bytes(),
+                dify_role,
+            ))
+
+        if not uploads:
+            raise HTTPException(409, "No uploadable documents are stored for this run.")
+
+        new_id, request_uuid = _start_workflow_run(
+            uploads,
+            str(info.get("output_mode") or "json"),
+            request_uuid=request_uuid,
+            attempt=attempt + 1,
+            requeued_from=run_id,
+        )
+    return {"run_id": new_id, "request_uuid": request_uuid, "attempt": attempt + 1}
 
 
 @app.delete("/api/runs/{run_id}")

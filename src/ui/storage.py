@@ -16,6 +16,7 @@ class RunStorage:
         self._idx_path = self.base / "_runs.json"
         if not self._idx_path.exists():
             self._idx_path.write_text("[]", encoding="utf-8")
+        self._migrate_index()
 
     # -- helpers --
 
@@ -28,6 +29,20 @@ class RunStorage:
             encoding="utf-8",
         )
 
+    def _migrate_index(self) -> None:
+        """Give older runs a stable request UUID and an attempt number."""
+        idx = self._index()
+        changed = False
+        for entry in idx:
+            if not entry.get("request_uuid"):
+                entry["request_uuid"] = str(uuid.uuid4())
+                changed = True
+            if not entry.get("attempt"):
+                entry["attempt"] = 1
+                changed = True
+        if changed:
+            self._save_index(idx)
+
     def _run_dir(self, run_id: str) -> Path:
         return self.base / run_id
 
@@ -36,12 +51,23 @@ class RunStorage:
     def new_run_id(self) -> str:
         return f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
 
-    def create_run(self, run_id: str) -> str:
+    def create_run(
+        self,
+        run_id: str,
+        request_uuid: str | None = None,
+        attempt: int = 1,
+        requeued_from: str | None = None,
+    ) -> str:
         """Create a run directory and index entry.  Returns *run_id*."""
         self._run_dir(run_id).mkdir(parents=True, exist_ok=True)
         idx = self._index()
         entry = {
             "run_id": run_id,
+            "request_uuid": request_uuid or str(uuid.uuid4()),
+            "attempt": attempt,
+            "requeued_from": requeued_from,
+            "dify_run_id": None,
+            "dify_task_id": None,
             "created_at": time.time(),
             "status": "pending",
             "source": "workflow",

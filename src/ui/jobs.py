@@ -86,6 +86,11 @@ class JobManager:
                 history_data=by_role.get("history"),
                 output_mode=output_mode,
             )
+            self.storage.update(
+                run_id,
+                dify_run_id=body.get("workflow_run_id"),
+                dify_task_id=body.get("task_id"),
+            )
 
             if self.storage.get(run_id).get("status") == "cancelled":
                 self.storage.save_response(run_id, body)

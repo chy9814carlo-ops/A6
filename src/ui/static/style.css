@@ -196,6 +196,7 @@ a { color: inherit; }
   .mode-tab:hover { color: var(--ink); }
   .thumb-btn:hover canvas { border-color: var(--rule-dark); }
   .run-delete:hover { color: var(--signal); }
+  .run-requeue:hover:not(:disabled) { color: var(--ink); }
 }
 
 /* ── Recent runs ledger ─────────────────────────────────── */
@@ -208,7 +209,7 @@ a { color: inherit; }
 .ledger-head h2 { font-size: 13px; font-weight: 700; }
 .ledger { list-style: none; }
 .run-item {
-  display: grid; grid-template-columns: minmax(0, 1fr) 30px;
+  display: grid; grid-template-columns: minmax(0, 1fr) 30px 30px;
   border-bottom: 1px solid var(--rule);
 }
 .run-item.is-active {
@@ -222,6 +223,7 @@ a { color: inherit; }
   min-width: 0;
 }
 .run-date { font-size: 10px; color: var(--ink-2); }
+.run-uuid { font-family: var(--mono); font-size: 12px; }
 .run-line { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .run-status { font-size: 12px; font-weight: 600; }
 .run-status.status-completed { color: var(--pass); }
@@ -229,10 +231,14 @@ a { color: inherit; }
 .run-status.status-running, .run-status.status-uploading, .run-status.status-pending { color: var(--caution); }
 .run-count { font-size: 10px; color: var(--ink-2); }
 .run-meta { font-size: 10px; color: var(--ink-2); }
-.run-delete {
+.run-requeue, .run-delete {
+  display: flex; align-items: center; justify-content: center;
   border: 0; background: none; color: var(--ink-2);
-  font-size: 14px; line-height: 1;
+  font-size: 14px; line-height: 1; cursor: pointer;
 }
+.run-requeue { font-size: 16px; }
+.run-requeue:disabled { opacity: .28; cursor: default; }
+.run-action-spacer { display: block; }
 #clear-runs, #drawer-clear-runs { display: block; margin-top: 12px; }
 .empty-state {
   padding: 24px 0; text-align: left;

@@ -470,8 +470,12 @@ function renderRunsInto(list) {
     const docs = Number(r.doc_count ?? 0) || 0;
     const status = String(r.status || 'unknown').toLowerCase();
     const imported = r.source === 'import';
+    const busy = ['pending', 'uploading', 'running', 'parsing'].includes(status);
     const statusLabel = imported ? 'Imported' : statusText(status);
     const statusClass = imported ? 'status-completed' : `status-${status}`;
+    const attempt = Math.max(1, Number(r.attempt) || 1);
+    const requestUuid = String(r.request_uuid || '');
+    const shortUuid = requestUuid.slice(0, 8);
     const d = new Date((r.created_at || 0) * 1000);
     const date = Number.isNaN(d.getTime())
       ? '—'
@@ -479,6 +483,20 @@ function renderRunsInto(list) {
     const time = Number.isNaN(d.getTime())
       ? ''
       : d.toLocaleTimeString(undefined, {hour: '2-digit', minute: '2-digit'});
+    const uuidMeta = requestUuid
+      ? ` · <span class="run-uuid" title="${esc(requestUuid)}">UUID ${esc(shortUuid)}</span>`
+      : '';
+    const attemptMeta = attempt > 1 ? ` · attempt ${attempt}` : '';
+    const requeueTitle = imported
+      ? 'Imported results cannot be requeued'
+      : busy
+        ? 'This attempt is still running'
+        : docs === 0
+          ? 'No stored documents to requeue'
+          : 'Requeue request';
+    const requeueButton = imported
+      ? '<span class="run-action-spacer"></span>'
+      : `<button type="button" class="run-requeue" data-requeue="${esc(r.run_id)}" title="${esc(requeueTitle)}" aria-label="Requeue request"${busy || docs === 0 ? ' disabled' : ''}>&#8635;</button>`;
     return `<li class="run-item${active}" data-run="${esc(r.run_id)}">
       <button type="button" class="run-open" data-run="${esc(r.run_id)}">
         <span class="run-date mono">${esc(date)}, ${esc(time)}</span>
@@ -486,8 +504,9 @@ function renderRunsInto(list) {
           <span class="run-status ${esc(statusClass)}">${esc(statusLabel)}</span>
           <span class="run-count">${findings} finding${findings === 1 ? '' : 's'}</span>
         </span>
-        <span class="run-meta">${docs} document${docs === 1 ? '' : 's'}</span>
+        <span class="run-meta">${docs} document${docs === 1 ? '' : 's'}${uuidMeta}${attemptMeta}</span>
       </button>
+      ${requeueButton}
       <button type="button" class="run-delete" data-delete="${esc(r.run_id)}" title="Delete run">×</button>
     </li>`;
   }).join('');
@@ -499,11 +518,36 @@ document.addEventListener('click', (ev) => {
     openRun(open.dataset.run);
     return;
   }
+  const requeue = ev.target.closest('.run-requeue');
+  if (requeue && requeue.dataset.requeue) {
+    requeueRun(requeue.dataset.requeue, requeue);
+    return;
+  }
   const del = ev.target.closest('.run-delete');
   if (del && del.dataset.delete) {
     deleteRun(del.dataset.delete);
   }
 });
+
+async function requeueRun(runId, btn) {
+  if (!confirm(
+    `Requeue request ${runId}?\n\nA new attempt will start. The current result will stay available.`,
+  )) return;
+
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch(`/api/runs/${runId}/requeue`, {method: 'POST'});
+    if (!resp.ok) {
+      alert(await resp.text());
+      return;
+    }
+    const data = await resp.json();
+    await loadRuns();
+    await openRun(data.run_id);
+  } finally {
+    if (btn && btn.isConnected) btn.disabled = false;
+  }
+}
 
 async function deleteRun(runId) {
   if (!confirm(`Delete run ${runId} and all its stored documents?`)) return;
@@ -617,6 +661,14 @@ function renderResultHeader(data) {
   meta.push(`<span>${state.findings.length} finding${state.findings.length === 1 ? '' : 's'}</span>`);
   if (state.documents.length) {
     meta.push(`<span>${state.documents.length} document${state.documents.length === 1 ? '' : 's'}</span>`);
+  }
+  const requestUuid = String(data.request_uuid || '');
+  if (requestUuid) {
+    meta.push(`<span class="mono" title="${esc(requestUuid)}">UUID ${esc(requestUuid.slice(0, 8))}</span>`);
+  }
+  const attempt = Math.max(1, Number(data.attempt) || 1);
+  if (attempt > 1) {
+    meta.push(`<span>Attempt ${attempt}</span>`);
   }
 
   $('#overall-badges').innerHTML =

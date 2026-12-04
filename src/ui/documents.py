@@ -1294,6 +1294,11 @@ def write_record(
 
     record = {
         "run_id": run_id,
+        "request_uuid": entry.get("request_uuid"),
+        "attempt": entry.get("attempt"),
+        "requeued_from": entry.get("requeued_from"),
+        "dify_run_id": entry.get("dify_run_id"),
+        "dify_task_id": entry.get("dify_task_id"),
         "source": source,
         "result_source": result_source,
         "created_at": entry.get("created_at"),

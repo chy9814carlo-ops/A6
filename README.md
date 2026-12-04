@@ -8,6 +8,8 @@ workflow, then reviewing findings page by page with section highlighting.
 - Intake rows for Current Report (required), Proposal, Supporting Document and
   Previous Reports (multiple).
 - Live progress while Dify runs, plus Recent Runs with delete / clear.
+- Each request gets a stable UUID. Requeue starts a new attempt from the stored
+  DOCX files without overwriting the previous result.
 - DOCX → PDF conversion with LibreOffice, so pages are real, fixed pages.
 - PDF.js viewer: page navigation, fit-width/zoom, pre-generated page
   thumbnails and independent scrolling inside a fixed-height document pane.
@@ -143,6 +145,7 @@ falls back to lazy preparation.
 | `GET` | `/api/runs/{id}/images/{source}/{index}` | Extracted evidence image |
 | `GET` | `/api/runs/{id}/record` | Original-file and image record with hashes |
 | `POST` | `/api/runs/{id}/cancel` | Cancel a pending/running run |
+| `POST` | `/api/runs/{id}/requeue` | Start a new attempt from the stored documents |
 | `DELETE` | `/api/runs/{id}` | Delete one run and its files |
 | `DELETE` | `/api/history` | Delete all runs |
 | `GET` | `/api/history` | Recent runs |
@@ -150,6 +153,9 @@ falls back to lazy preparation.
 | `GET` | `/api/runs/{id}/download?artifact=...` | Download response/output/result |
 
 Document roles: `report_final`, `supporting_doc`, `proposal`, `history`.
+
+Each run records `request_uuid` (stable across retries), `attempt`,
+`requeued_from`, and the Dify `dify_run_id` / `dify_task_id` once available.
 
 ## Storage layout
 
