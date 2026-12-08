@@ -10,6 +10,8 @@ workflow, then reviewing findings page by page with section highlighting.
 - Live progress while Dify runs, plus Recent Runs with delete / clear.
 - Each request gets a stable UUID. Requeue starts a new attempt from the stored
   DOCX files without overwriting the previous result.
+- Failed workflows show a dedicated failure screen with the workflow error,
+  original-document downloads, response download, and requeue action.
 - DOCX → PDF conversion with LibreOffice, so pages are real, fixed pages.
 - PDF.js viewer: page navigation, fit-width/zoom, pre-generated page
   thumbnails and independent scrolling inside a fixed-height document pane.

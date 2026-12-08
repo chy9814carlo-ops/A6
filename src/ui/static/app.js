@@ -34,6 +34,7 @@ const state = {
   findings: [],
   documents: [],
   selected: null,
+  selectedEvidenceIdx: 0,
   filter: 'all',
   activeDoc: null,
   activeView: 'document',
@@ -136,6 +137,7 @@ function statusText(status) {
 function showView(name) {
   $('#upload-view').classList.toggle('hidden', name !== 'upload');
   $('#progress-view').classList.toggle('hidden', name !== 'progress');
+  $('#failure-view').classList.toggle('hidden', name !== 'failure');
   $('#result-view').classList.toggle('hidden', name !== 'result');
 }
 
@@ -439,6 +441,14 @@ $('#progress-back').addEventListener('click', () => {
   loadRuns();
 });
 
+$('#failure-back').addEventListener('click', () => {
+  stopPolling();
+  showView('upload');
+  loadRuns();
+});
+
+$('#failure-runs').addEventListener('click', openDrawer);
+
 /* ══════════════════════════════════════════════════════════
    Run history
    ══════════════════════════════════════════════════════════ */
@@ -604,6 +614,7 @@ async function openRun(runId, findingIndex = null) {
   state.page = 1;
   state.pages = 0;
   state.selected = null;
+  state.selectedEvidenceIdx = 0;
   state.highlight = null;
   state.activeDoc = null;
   state.activeView = 'document';
@@ -618,6 +629,12 @@ async function openRun(runId, findingIndex = null) {
     showView('progress');
     renderProgress(data);
     startPolling();
+    return;
+  }
+
+  if (!data.final) {
+    showView('failure');
+    renderFailure(data);
     return;
   }
 
@@ -645,6 +662,106 @@ async function openRun(runId, findingIndex = null) {
       showViewerStatus('No stored documents for this run.', true);
     }
   }
+}
+
+function renderFailure(data) {
+  const workflow = data._workflow || {};
+  const result = data.result || {};
+  const meta = data.meta || {};
+  const runStatus = String(data.status || workflow.status || 'failed').toLowerCase();
+  const cancelled = runStatus === 'cancelled';
+  const errorValue = (
+    workflow.error
+    || data.workflow_error
+    || result.workflow_error
+    || result.parse_error
+    || meta.error
+    || data.detail
+    || data.error
+    || ''
+  );
+  const errorText = typeof errorValue === 'string'
+    ? errorValue.trim()
+    : (errorValue == null ? '' : JSON.stringify(errorValue, null, 2));
+
+  $('#failure-title').textContent = cancelled
+    ? 'Request cancelled before a result was produced'
+    : 'Workflow could not process this request';
+
+  let message = 'The workflow returned no usable result.';
+  const errorLines = errorText
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const errorSummary = (
+    errorLines.filter((line) => /(?:Error|Exception):/.test(line)).slice(-1)[0]
+    || errorLines[errorLines.length - 1]
+    || ''
+  );
+  if (cancelled) {
+    message = 'The run was cancelled before the workflow returned a usable result.';
+  } else if (errorSummary && errorSummary.length <= 260) {
+    message = errorSummary;
+  } else if (errorText) {
+    message = 'The workflow ended with an error. See the technical details below.';
+  }
+  $('#failure-message').textContent = message;
+
+  const details = $('#failure-details');
+  const trace = $('#failure-trace');
+  trace.textContent = errorText;
+  details.open = false;
+  details.classList.toggle('hidden', !errorText);
+
+  const docs = data.documents || [];
+  const requestUuid = String(data.request_uuid || '');
+  const attempt = Math.max(1, Number(data.attempt) || 1);
+  const metaRows = [
+    ['Run ID', data.run_id || '—', true],
+    ['Request UUID', requestUuid || '—', true],
+    ['Attempt', String(attempt), false],
+    ['Status', cancelled ? 'Cancelled' : 'Failed', false],
+    ['Started', fmtDateTime(data.created_at), false],
+    ['Documents', String(docs.length), false],
+  ];
+  $('#failure-meta').innerHTML = metaRows.map(([label, value, mono]) => (
+    `<div><dt>${esc(label)}</dt><dd${mono ? ' class="mono"' : ''}>${esc(value)}</dd></div>`
+  )).join('');
+
+  $('#failure-response').href =
+    `/api/runs/${encodeURIComponent(data.run_id)}/download?artifact=response.json`;
+  $('#failure-response').classList.toggle('hidden', data.has_response === false);
+
+  const docList = $('#failure-docs');
+  if (!docs.length) {
+    docList.innerHTML = '<p class="muted">No original documents are stored for this run.</p>';
+  } else {
+    docList.innerHTML = `<h3>Uploaded documents</h3><ul>${docs.map((doc) => {
+      const role = String(doc.role || 'document');
+      const index = Number(doc.index || 1);
+      const label = role === 'history'
+        ? `${DOC_LABELS.history} ${index}`
+        : (DOC_LABELS[role] || role);
+      const name = doc.filename || label;
+      return `<li>
+        <span class="failure-doc-name">${esc(name)} <span class="failure-doc-role">${esc(label)}</span></span>
+        <a class="text-action" href="/api/runs/${encodeURIComponent(data.run_id)}/documents/${encodeURIComponent(role)}/original?index=${index}" download>Download</a>
+      </li>`;
+    }).join('')}</ul>`;
+  }
+
+  const btn = $('#failure-requeue');
+  const imported = data.source === 'import';
+  const busy = ['pending', 'uploading', 'running', 'parsing'].includes(runStatus);
+  btn.disabled = imported || busy || docs.length === 0;
+  btn.title = imported
+    ? 'Imported results cannot be requeued'
+    : busy
+      ? 'This attempt is still running'
+      : docs.length === 0
+        ? 'No stored documents to requeue'
+        : '';
+  btn.onclick = () => requeueRun(data.run_id, btn);
 }
 
 function renderResultHeader(data) {
@@ -786,6 +903,60 @@ function locLabel(loc) {
   return `p. ${loc.page} · ${locKind(loc)}${extra}`;
 }
 
+function primaryRoleForFinding(f) {
+  return roleFromFile((f?.evidence || [])[0]?.file) || 'other';
+}
+
+function sectionLabelForFinding(f) {
+  const ev = (f?.evidence || [])[0];
+  return String(ev?.section || f?.subject || f?.kpi_id || '').trim();
+}
+
+function buildRuleGroups(findings) {
+  const byDoc = new Map();
+  for (const f of findings) {
+    const role = primaryRoleForFinding(f);
+    if (!byDoc.has(role)) byDoc.set(role, new Map());
+    const byCheck = byDoc.get(role);
+    const checkKey = String(f.check || '—').trim().toUpperCase();
+    if (!byCheck.has(checkKey)) {
+      byCheck.set(checkKey, {
+        role,
+        check: f.check || '—',
+        checkKey,
+        severity: f.severity || 'warning',
+        items: [],
+      });
+    }
+    const grp = byCheck.get(checkKey);
+    if (f.severity === 'error') grp.severity = 'error';
+    grp.items.push(f);
+  }
+  return byDoc;
+}
+
+function groupForFinding(finding) {
+  if (!finding) return null;
+  const role = primaryRoleForFinding(finding);
+  const checkKey = String(finding.check || '—').trim().toUpperCase();
+  const visible = state.findings.filter((f) =>
+    state.filter === 'all' ? true : f.severity === state.filter,
+  );
+  const items = visible.filter(
+    (f) =>
+      primaryRoleForFinding(f) === role &&
+      String(f.check || '—').trim().toUpperCase() === checkKey,
+  );
+  if (!items.length) return {role, check: finding.check || '—', checkKey, severity: finding.severity || 'warning', items: [finding]};
+  return {
+    role,
+    check: finding.check || '—',
+    checkKey,
+    severity: items.some((x) => x.severity === 'error') ? 'error' : (finding.severity || 'warning'),
+    items,
+  };
+}
+
 function renderFindings() {
   const list = $('#findings-list');
   if (!list) return;
@@ -798,36 +969,42 @@ function renderFindings() {
     return;
   }
 
-  const groups = new Map();
-  for (const f of visible) {
-    const role = roleFromFile((f.evidence || [])[0]?.file) || 'other';
-    if (!groups.has(role)) groups.set(role, []);
-    groups.get(role).push(f);
-  }
-
+  const byDoc = buildRuleGroups(visible);
   const order = ['report_final', 'supporting_doc', 'proposal', 'history', 'other'];
   let html = '';
   let seq = 0;
   for (const role of order) {
-    const items = groups.get(role);
-    if (!items?.length) continue;
+    const byCheck = byDoc.get(role);
+    if (!byCheck?.size) continue;
     html += `<li class="finding-group">${esc(DOC_LABELS[role] || 'Other')}</li>`;
-    for (const f of items) {
-      const loc = locationFor(f);
-      const page = role === 'proposal' ? 'hidden' : locLabel(loc);
-      const active = state.selected === f._index ? ' is-active' : '';
-      const sev = `sev-${esc(f.severity || 'warning')}`;
-      const sevLabel = f.severity === 'error' ? 'Error' : 'Warning';
+    for (const grp of byCheck.values()) {
+      const primary = grp.items[0];
+      const count = grp.items.length;
+      const active = grp.items.some((item) => item._index === state.selected) ? ' is-active' : '';
+      const sev = `sev-${esc(grp.severity || 'warning')}`;
+      const sevLabel = grp.severity === 'error' ? 'Error' : 'Warning';
+      const countBadge = count > 1
+        ? `<span class="finding-count mono">${count} sections</span>`
+        : '';
+      const sectionNames = count > 1
+        ? [...new Set(grp.items.map(sectionLabelForFinding).filter(Boolean))]
+        : [];
+      const preview = sectionNames.length
+        ? `<span class="finding-sections">${esc(sectionNames.join(' · '))}</span>`
+        : '';
       html += `<li>
-        <button type="button" class="finding-item ${sev}${active}" data-finding="${f._index}">
+        <button type="button" class="finding-item ${sev}${active}" data-finding="${primary._index}">
           <span class="finding-no mono">${String(++seq).padStart(2, '0')}</span>
           <span class="finding-main">
             <span class="finding-top">
-              <span class="finding-check">${esc(f.check || '—')}</span>
+              <span class="finding-check-wrap">
+                <span class="finding-check">${esc(grp.check)}</span>
+                ${countBadge}
+              </span>
               <span class="finding-sev">${esc(sevLabel)}</span>
             </span>
-            <span class="finding-msg">${esc(f.message || '')}</span>
-            <span class="finding-page mono">${esc(page)}</span>
+            <span class="finding-msg">${esc(primary.message || '')}</span>
+            ${preview}
           </span>
         </button>
       </li>`;
@@ -852,12 +1029,18 @@ function locationFor(finding) {
   return locationForRole(finding, roleFromFile(ev?.file));
 }
 
-function locationForRole(finding, role) {
+function locationForRole(finding, role, evidenceIdx = null) {
   if (!finding || !role) return null;
   const doc = docForRole(role);
   if (!doc) return null;
   const prep = state.preps[docKey(role, doc.index || 1)];
-  return (prep?.findings || []).find((x) => x.finding_index === finding._index) || null;
+  const loc = (prep?.findings || []).find((x) => x.finding_index === finding._index) || null;
+  if (!loc) return null;
+  if (evidenceIdx != null && Array.isArray(loc.evidence_locations)) {
+    const exact = loc.evidence_locations.find((x) => x.evidence_index === evidenceIdx);
+    if (exact) return exact;
+  }
+  return loc;
 }
 
 function prepKeyForFinding(finding) {
@@ -870,12 +1053,14 @@ function prepKeyForFinding(finding) {
 function prefetchFindingPreps() {
   const seen = new Set();
   for (const finding of state.findings) {
-    const role = roleFromFile((finding.evidence || [])[0]?.file);
-    if (!role || role === 'proposal' || seen.has(role)) continue;
-    const doc = docForRole(role);
-    if (!doc) continue;
-    seen.add(role);
-    ensurePrep(role, doc.index || 1);
+    for (const ev of finding.evidence || []) {
+      const role = roleFromFile(ev?.file);
+      if (!role || role === 'proposal' || seen.has(role)) continue;
+      const doc = docForRole(role);
+      if (!doc) continue;
+      seen.add(role);
+      ensurePrep(role, doc.index || 1);
+    }
   }
 }
 
@@ -912,6 +1097,7 @@ async function ensurePrep(role, index = 1) {
 
 async function selectFinding(index) {
   state.selected = index;
+  state.selectedEvidenceIdx = 0;
   renderFindings();
   if (isMobile()) setMobileTab('document');
   const finding = findingByIndex(index);
@@ -937,8 +1123,8 @@ async function selectFinding(index) {
 
   renderDetail(finding, null, 'Locating…');
   await openDocument(role, doc.index || 1);
-  const prep = await ensurePrep(role, doc.index || 1);
-  const loc = (prep.findings || []).find((x) => x.finding_index === index) || null;
+  await ensurePrep(role, doc.index || 1);
+  const loc = locationForRole(finding, role, 0);
   renderDetail(finding, loc);
 
   if (loc?.page) {
@@ -952,17 +1138,11 @@ async function selectFinding(index) {
       highlightMode: loc.highlight_mode,
     };
     await goToPage(loc.page);
-    if (loc.status === 'approximate') {
-      showViewerStatus('Section located approximately; no exact section heading was found.', true);
-    } else if (!(loc.rects || []).length) {
-      showViewerStatus(`Page ${loc.page} — ${loc.matched_by === 'images' ? 'image evidence' : 'section located'}`, true);
-    } else {
-      showViewerStatus(`${locLabel(loc)}${loc.multi_line ? ' · multi-line' : ''}`, false);
-    }
+    showViewerStatus('');
   } else {
     state.highlight = null;
     drawHighlights();
-    showViewerStatus('Section mapped, but its page could not be located in this document.', true);
+    showViewerStatus('');
   }
 }
 
@@ -994,27 +1174,77 @@ function renderDetail(finding, loc, loadingText) {
     pageText = `${locLabel(loc)}${inferred ? ' — inferred' : ''}`;
   }
 
-  const evidence = (finding.evidence || []).map((ev, i) => {
-    const evRole = roleFromFile(ev.file);
-    const doc = docForRole(evRole);
-    const evIndex = doc?.index || 1;
-    const evLoc = locationForRole(finding, evRole);
-    const page = evRole === 'proposal'
-      ? 'page hidden'
-      : (evLoc?.page ? `p. ${evLoc.page}` : 'page not located');
-    const pageStatus = friendlyStatus(ev.page_status);
-    const sectionStatus = friendlyStatus(ev.section_status);
-    const evKind = evLoc?.page ? locKind(evLoc) : '';
-    const evText = String(evLoc?.matched_text || '').trim();
-    const evTextShort = evText.length > 160 ? `${evText.slice(0, 157)}…` : evText;
-    return `<button type="button" class="citation${i === 0 ? ' is-active' : ''}"
-      data-evidence-role="${esc(evRole)}" data-evidence-index="${evIndex}">
-      <span class="citation-file">${esc(DOC_LABELS[evRole] || ev.file || 'Document')}</span>
-      <span class="citation-section">${esc(ev.section || 'Section not specified')}</span>
-      <span class="citation-status">${esc(page)}${evKind ? ` · ${esc(evKind)}` : ''} · ${esc(pageStatus)}${pageStatus && sectionStatus ? ' / ' : ''}${esc(sectionStatus)}</span>
-      ${evTextShort ? `<span class="citation-text">${esc(evTextShort)}</span>` : ''}
-    </button>`;
-  }).join('');
+  const grp = groupForFinding(finding);
+  const isGrouped = Boolean(grp && grp.items.length > 1);
+  const activePos = isGrouped ? Math.max(0, grp.items.findIndex((x) => x._index === finding._index)) : 0;
+
+  let evidenceBlockHtml = '';
+  if (isGrouped) {
+    const prevIdx = activePos > 0 ? grp.items[activePos - 1]._index : grp.items[grp.items.length - 1]._index;
+    const nextIdx = activePos < grp.items.length - 1 ? grp.items[activePos + 1]._index : grp.items[0]._index;
+    const cards = grp.items.map((item, idx) => {
+      const ev0 = (item.evidence || [])[0] || {};
+      const itemRole = roleFromFile(ev0.file);
+      const itemLoc = locationForRole(item, itemRole, 0);
+      const itemPage = itemRole === 'proposal'
+        ? 'page hidden'
+        : (itemLoc?.page ? `p. ${itemLoc.page}` : 'page not located');
+      const itemKind = itemLoc?.page ? locKind(itemLoc) : '';
+      const itemText = String(itemLoc?.matched_text || '').trim();
+      const itemTextShort = itemText.length > 120 ? `${itemText.slice(0, 117)}…` : itemText;
+      const isCurrent = item._index === finding._index;
+      return `<button type="button" class="citation${isCurrent ? ' is-active' : ''}"
+        data-group-finding="${item._index}">
+        <span class="citation-top-row">
+          <span class="citation-file">${esc(ev0.section || item.subject || `Section ${idx + 1}`)}</span>
+          <span class="citation-page mono">${esc(itemPage)}</span>
+        </span>
+        ${item.found ? `<span class="citation-found">${esc(item.found)}</span>` : ''}
+        <span class="citation-status">${esc(DOC_LABELS[itemRole] || ev0.file || 'Document')}${itemKind ? ` · ${esc(itemKind)}` : ''}</span>
+        ${itemTextShort ? `<span class="citation-text">${esc(itemTextShort)}</span>` : ''}
+      </button>`;
+    }).join('');
+    evidenceBlockHtml = `
+      <div class="evidence-cite">
+        <div class="affected-head">
+          <h4>Affected sections (${grp.items.length})</h4>
+          <div class="affected-stepper">
+            <button type="button" class="stepper-btn" data-step-finding="${prevIdx}" aria-label="Previous affected section">‹</button>
+            <span class="stepper-pos mono">${activePos + 1} / ${grp.items.length}</span>
+            <button type="button" class="stepper-btn" data-step-finding="${nextIdx}" aria-label="Next affected section">›</button>
+          </div>
+        </div>
+        ${cards}
+      </div>`;
+  } else {
+    const evidence = (finding.evidence || []).map((ev, i) => {
+      const evRole = roleFromFile(ev.file);
+      const doc = docForRole(evRole);
+      const evIndex = doc?.index || 1;
+      const evLoc = locationForRole(finding, evRole, i);
+      const page = evRole === 'proposal'
+        ? 'page hidden'
+        : (evLoc?.page ? `p. ${evLoc.page}` : 'page not located');
+      const pageStatus = friendlyStatus(ev.page_status);
+      const sectionStatus = friendlyStatus(ev.section_status);
+      const evKind = evLoc?.page ? locKind(evLoc) : '';
+      const evText = String(evLoc?.matched_text || '').trim();
+      const evTextShort = evText.length > 160 ? `${evText.slice(0, 157)}…` : evText;
+      const isCurrent = i === state.selectedEvidenceIdx;
+      return `<button type="button" class="citation${isCurrent ? ' is-active' : ''}"
+        data-evidence-role="${esc(evRole)}" data-evidence-index="${evIndex}" data-evidence-pos="${i}">
+        <span class="citation-file">${esc(DOC_LABELS[evRole] || ev.file || 'Document')}</span>
+        <span class="citation-section">${esc(ev.section || 'Section not specified')}</span>
+        <span class="citation-status">${esc(page)}${evKind ? ` · ${esc(evKind)}` : ''} · ${esc(pageStatus)}${pageStatus && sectionStatus ? ' / ' : ''}${esc(sectionStatus)}</span>
+        ${evTextShort ? `<span class="citation-text">${esc(evTextShort)}</span>` : ''}
+      </button>`;
+    }).join('');
+    evidenceBlockHtml = `
+      <div class="evidence-cite">
+        <h4>Evidence</h4>
+        ${evidence || '<p class="muted">No evidence recorded for this finding.</p>'}
+      </div>`;
+  }
 
   const assessment = (
     finding.assessment && typeof finding.assessment === 'object'
@@ -1038,6 +1268,7 @@ function renderDetail(finding, loc, loadingText) {
     <div class="evidence-top">
       <span class="evidence-check">${esc(finding.check || '—')}</span>
       <span class="evidence-sev ${sev}">${esc(sevLabel)}</span>
+      ${isGrouped ? `<span class="finding-count mono">${grp.items.length} sections</span>` : ''}
       <span class="evidence-page">${esc(pageText)}</span>
     </div>
 
@@ -1062,10 +1293,7 @@ function renderDetail(finding, loc, loadingText) {
       ${corrective && corrective !== action ? `<div class="value" style="margin-top:6px">${esc(corrective)}</div>` : ''}
     </div>` : ''}
 
-    <div class="evidence-cite">
-      <h4>Evidence</h4>
-      ${evidence || '<p class="muted">No evidence recorded for this finding.</p>'}
-    </div>
+    ${evidenceBlockHtml}
 
     ${actions.length ? `<div class="evidence-actions">${actions.join('')}</div>` : ''}
   `;
@@ -1073,14 +1301,30 @@ function renderDetail(finding, loc, loadingText) {
   el.querySelector('[data-open-page]')?.addEventListener('click', (ev) => {
     goToPage(Number(ev.currentTarget.dataset.openPage));
   });
-  el.querySelectorAll('.citation').forEach((button) => {
+  el.querySelectorAll('[data-group-finding]').forEach((button) => {
     button.addEventListener('click', () => {
-      jumpToEvidence(finding, button.dataset.evidenceRole, Number(button.dataset.evidenceIndex) || 1);
+      selectFinding(Number(button.dataset.groupFinding));
+    });
+  });
+  el.querySelectorAll('[data-step-finding]').forEach((button) => {
+    button.addEventListener('click', () => {
+      selectFinding(Number(button.dataset.stepFinding));
+    });
+  });
+  el.querySelectorAll('.citation[data-evidence-role]').forEach((button) => {
+    button.addEventListener('click', () => {
+      jumpToEvidence(
+        finding,
+        button.dataset.evidenceRole,
+        Number(button.dataset.evidenceIndex) || 1,
+        Number(button.dataset.evidencePos) || 0,
+      );
     });
   });
 }
 
-async function jumpToEvidence(finding, role, index) {
+async function jumpToEvidence(finding, role, index, evidencePos = 0) {
+  state.selectedEvidenceIdx = evidencePos;
   if (role === 'proposal') {
     showDocumentView();
     showViewerStatus('Proposal pages are hidden; this finding comes from the contract reference.', true);
@@ -1094,8 +1338,8 @@ async function jumpToEvidence(finding, role, index) {
   }
   if (isMobile()) setMobileTab('document');
   await openDocument(role, index);
-  const prep = await ensurePrep(role, index);
-  const loc = (prep.findings || []).find((x) => x.finding_index === finding._index) || null;
+  await ensurePrep(role, index);
+  const loc = locationForRole(finding, role, evidencePos);
   if (loc?.page) {
     state.highlight = {
       page: loc.page,
@@ -1107,17 +1351,13 @@ async function jumpToEvidence(finding, role, index) {
       highlightMode: loc.highlight_mode,
     };
     await goToPage(loc.page);
-    showViewerStatus(`${locLabel(loc)}${loc.multi_line ? ' · multi-line' : ''}`, false);
+    showViewerStatus('');
   } else {
     state.highlight = null;
     drawHighlights();
-    showViewerStatus('Section mapped, but its page could not be located in this document.', true);
+    showViewerStatus('');
   }
   renderDetail(finding, loc);
-  document.querySelectorAll('.citation').forEach((el) => el.classList.remove('is-active'));
-  document.querySelectorAll(
-    `.citation[data-evidence-role="${role}"][data-evidence-index="${index}"]`,
-  ).forEach((el) => el.classList.add('is-active'));
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -1443,7 +1683,17 @@ async function renderPage(num) {
 
 async function goToPage(num) {
   await renderPage(num);
-  $('#pdf-stage').scrollTop = 0;
+  const stage = $('#pdf-stage');
+  if (!stage) return;
+  const firstHl = $('#highlight-layer .hl');
+  if (firstHl && state.highlight && state.highlight.page === state.page) {
+    const stageRect = stage.getBoundingClientRect();
+    const hlRect = firstHl.getBoundingClientRect();
+    const offset = stage.scrollTop + (hlRect.top - stageRect.top) - Math.max(48, stage.clientHeight * 0.35);
+    stage.scrollTop = Math.max(0, offset);
+  } else {
+    stage.scrollTop = 0;
+  }
 }
 
 function drawHighlights() {
@@ -1593,6 +1843,7 @@ function resetToUpload() {
   state.findings = [];
   state.documents = [];
   state.selected = null;
+  state.selectedEvidenceIdx = 0;
   state.preps = {};
   state.prepPromises = {};
   state.pdfs = {};

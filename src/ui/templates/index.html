@@ -155,6 +155,27 @@
     </div>
   </section>
 
+  <section id="failure-view" class="view hidden">
+    <div class="failure-sheet">
+      <div class="sheet-head">
+        <h2 id="failure-title">Workflow could not process this request</h2>
+        <button id="failure-back" class="text-action" type="button">Back</button>
+      </div>
+      <p id="failure-message" class="failure-message"></p>
+      <details id="failure-details" class="failure-details hidden">
+        <summary>Technical details</summary>
+        <pre id="failure-trace" class="failure-trace"></pre>
+      </details>
+      <dl id="failure-meta" class="failure-meta"></dl>
+      <div class="failure-actions">
+        <button id="failure-requeue" class="btn-ink" type="button">Requeue request</button>
+        <a id="failure-response" class="text-action" href="#" download>Download response</a>
+        <button id="failure-runs" class="text-action" type="button">Open runs</button>
+      </div>
+      <div id="failure-docs" class="failure-docs"></div>
+    </div>
+  </section>
+
   <!-- ── Result ─────────────────────────────────────────────── -->
   <section id="result-view" class="view hidden">
     <div class="case-head">

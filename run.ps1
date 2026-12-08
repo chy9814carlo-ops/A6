@@ -1,6 +1,6 @@
 param(
-    [string]$BindHost = "127.0.0.1",
-    [int]$Port = 8000
+    [string]$BindHost = "0.0.0.0",
+    [int]$Port = 7999
 )
 
 $ErrorActionPreference = "Stop"

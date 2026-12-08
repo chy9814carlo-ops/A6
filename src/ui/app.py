@@ -291,17 +291,26 @@ async def get_run(run_id: str):
                 pass
 
     resp_path = run_dir / "response.json"
+    out["has_response"] = resp_path.exists()
     if resp_path.exists():
         try:
             body = json.loads(resp_path.read_text(encoding="utf-8"))
-            data = (body or {}).get("data") or {}
+            body = body if isinstance(body, dict) else {}
+            data = body.get("data") or {}
+            data = data if isinstance(data, dict) else {}
+            workflow_error = data.get("error") or body.get("error")
+            workflow_status = data.get("status")
+            if not workflow_status and body.get("error"):
+                workflow_status = "failed"
             out["_workflow"] = {
-                "run_id": data.get("id"),
-                "status": data.get("status"),
+                "run_id": data.get("id") or body.get("workflow_run_id"),
+                "status": workflow_status,
                 "elapsed_time": data.get("elapsed_time"),
                 "total_tokens": data.get("total_tokens"),
-                "error": data.get("error"),
+                "error": workflow_error,
             }
+            out["workflow_status"] = out.get("workflow_status") or workflow_status
+            out["workflow_error"] = out.get("workflow_error") or workflow_error
         except Exception:
             pass
 

@@ -91,6 +91,16 @@ class JobManager:
                 dify_run_id=body.get("workflow_run_id"),
                 dify_task_id=body.get("task_id"),
             )
+            workflow_data = (body or {}).get("data") or {}
+            workflow_status = str(workflow_data.get("status") or "")
+            workflow_error = str(
+                workflow_data.get("error") or (body or {}).get("error") or ""
+            )
+            self.storage.update(
+                run_id,
+                workflow_status=workflow_status or None,
+                workflow_error=workflow_error or None,
+            )
 
             if self.storage.get(run_id).get("status") == "cancelled":
                 self.storage.save_response(run_id, body)
@@ -109,36 +119,59 @@ class JobManager:
             self.storage.save_meta(run_id, meta)
 
             finding_count = 0
-            if final is not None:
-                self.storage.save_final(run_id, final)
-                findings = [
-                    item for item in (final.get("findings") or []) if isinstance(item, dict)
-                ]
-                finding_count = len(findings)
-                errors = sum(1 for f in findings if f.get("severity") == "error")
-                warnings = sum(1 for f in findings if f.get("severity") == "warning")
+            run_dir = self.storage.base / run_id
+            docs = documents.list_documents(run_dir)
+
+            if final is None:
+                failure_detail = (
+                    workflow_error
+                    or meta.get("error")
+                    or "The workflow returned no usable result."
+                )
                 result: Dict[str, Any] = {
-                    "parsed": True,
-                    "output_type": type(final).__name__,
-                    "findings": len(findings),
-                    "errors": errors,
-                    "warnings": warnings,
-                    "overall": final.get("overall", {}),
-                }
-                cov = final.get("coverage") or {}
-                if cov:
-                    result["not_verified"] = cov.get("not_verified", [])
-            else:
-                errors = warnings = 0
-                result = {
                     "parsed": False,
                     "parse_error": meta.get("error", ""),
+                    "workflow_status": workflow_status or "failed",
+                    "workflow_error": workflow_error,
                 }
+                self.storage.save_result(run_id, result)
+                self.storage.update(
+                    run_id,
+                    status="failed",
+                    finding_count=0,
+                    error_count=0,
+                    warning_count=0,
+                    parse_error=meta.get("error", ""),
+                    doc_count=len(docs),
+                    files=[d.get("filename") for d in docs],
+                    detail=failure_detail[:2000],
+                    workflow_status=workflow_status or "failed",
+                    workflow_error=workflow_error or failure_detail,
+                )
+                return
+
+            self.storage.save_final(run_id, final)
+            findings = [
+                item for item in (final.get("findings") or []) if isinstance(item, dict)
+            ]
+            finding_count = len(findings)
+            errors = sum(1 for f in findings if f.get("severity") == "error")
+            warnings = sum(1 for f in findings if f.get("severity") == "warning")
+            result = {
+                "parsed": True,
+                "output_type": type(final).__name__,
+                "findings": len(findings),
+                "errors": errors,
+                "warnings": warnings,
+                "overall": final.get("overall", {}),
+                "workflow_status": workflow_status or None,
+            }
+            cov = final.get("coverage") or {}
+            if cov:
+                result["not_verified"] = cov.get("not_verified", [])
 
             self.storage.save_result(run_id, result)
 
-            run_dir = self.storage.base / run_id
-            docs = documents.list_documents(run_dir)
             self.storage.update(
                 run_id,
                 status="completed",
@@ -156,6 +189,13 @@ class JobManager:
             ).start()
 
         except Exception as exc:
-            err_str = f"{type(exc).__name__}: {str(exc)[:800]}"
+            err_str = f"{type(exc).__name__}: {str(exc)[:4000]}"
             self.storage.save_response(run_id, {"error": err_str})
-            self.storage.update(run_id, status="failed", detail=err_str)
+            self.storage.update(
+                run_id,
+                status="failed",
+                detail=err_str[:2000],
+                parse_error=err_str,
+                workflow_status="failed",
+                workflow_error=err_str,
+            )
