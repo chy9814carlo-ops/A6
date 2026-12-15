@@ -1,0 +1,2658 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "A6 Report Portal",
+    "description": "FastAPI portal for submitting `.docx` operational report packages to the local **A6 (`A6v0.2.0` / `A6(ollama)`)** Dify workflow, polling run progress, and reviewing rule-grouped findings with LibreOffice PDF conversion, cross-page/per-evidence sentence highlighting, and extracted image evidence.",
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/": {
+      "get": {
+        "tags": [
+          "Portal"
+        ],
+        "summary": "Serve portal web UI",
+        "description": "Return the single-page A6 portal HTML with mtime cache-busted static CSS/JS links.",
+        "operationId": "index__get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs": {
+      "post": {
+        "tags": [
+          "Runs"
+        ],
+        "summary": "Submit documents for workflow review",
+        "description": "Upload one or more `.docx` files via `multipart/form-data`, store the originals on disk, and start a background Dify workflow run (`blocking` mode). At least one `.docx` file is required.",
+        "operationId": "submit_run_api_runs_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_submit_run_api_runs_post"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Workflow run queued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunSubmitResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Non-`.docx` file supplied or no files uploaded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/import": {
+      "post": {
+        "tags": [
+          "Runs"
+        ],
+        "summary": "Import saved workflow result (debug)",
+        "description": "Create a completed run offline from an existing `final.json` or full Dify `response.json` (up to 5 MB) plus optional `.docx` documents, without calling Dify. Triggers background PDF conversion, image extraction, thumbnail generation, and finding location warm-up.",
+        "operationId": "import_run_api_runs_import_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_import_run_api_runs_import_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Imported run created.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunSubmitResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON, missing `findings` array, or non-`.docx` upload.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`result_file` exceeds the 5 MB limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}": {
+      "get": {
+        "tags": [
+          "Runs"
+        ],
+        "summary": "Get run status and results",
+        "description": "Return full run metadata, elapsed time, parsed `result.json` / `output_meta.json` / `final.json`, workflow error summary (`_workflow`, `workflow_status`, `workflow_error`, `has_response`), stored documents list, and UI status hint.",
+        "operationId": "get_run_api_runs__run_id__get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier returned by `POST /api/runs` or `POST /api/runs/import`.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier returned by `POST /api/runs` or `POST /api/runs/import`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Run status and artifacts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunDetailResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "Runs"
+        ],
+        "summary": "Delete a run and its stored files",
+        "description": "Remove a non-active run entry from `_runs.json` and recursively delete its run directory.",
+        "operationId": "delete_run_api_runs__run_id__delete",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Run deleted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot delete an active run.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/documents": {
+      "get": {
+        "tags": [
+          "Documents"
+        ],
+        "summary": "List stored documents for a run",
+        "description": "Return the stored document manifest (`report_final`, `supporting_doc`, `proposal`, `history`) for a run.",
+        "operationId": "list_run_documents_api_runs__run_id__documents_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Stored document list.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentListResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/documents/{role}/original": {
+      "get": {
+        "tags": [
+          "Documents"
+        ],
+        "summary": "Download original uploaded DOCX",
+        "description": "Download the stored original `.docx` file for the specified document role and 1-based index.",
+        "operationId": "download_original_api_runs__run_id__documents__role__original_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Document role: `report_final`, `supporting_doc`, `proposal`, or `history`.",
+              "title": "Role"
+            },
+            "description": "Document role: `report_final`, `supporting_doc`, `proposal`, or `history`."
+          },
+          {
+            "name": "index",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "1-based index (used when multiple `history` documents exist).",
+              "default": 1,
+              "title": "Index"
+            },
+            "description": "1-based index (used when multiple `history` documents exist)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Original `.docx` file.",
+            "content": {
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Document entry or original file missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/documents/{role}/pdf": {
+      "get": {
+        "tags": [
+          "Documents"
+        ],
+        "summary": "Get converted PDF for a document",
+        "description": "Return the cached LibreOffice-converted PDF for the given document role, converting on demand if needed.",
+        "operationId": "download_pdf_api_runs__run_id__documents__role__pdf_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Document role: `report_final`, `supporting_doc`, `proposal`, or `history`.",
+              "title": "Role"
+            },
+            "description": "Document role: `report_final`, `supporting_doc`, `proposal`, or `history`."
+          },
+          {
+            "name": "index",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "1-based document index.",
+              "default": 1,
+              "title": "Index"
+            },
+            "description": "1-based document index."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Converted PDF document.",
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "LibreOffice PDF conversion failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/documents/{role}/thumbnails/{page}": {
+      "get": {
+        "tags": [
+          "Documents"
+        ],
+        "summary": "Get pre-generated page thumbnail",
+        "description": "Return the pre-generated JPEG thumbnail for a 1-based PDF page number.",
+        "operationId": "document_thumbnail_api_runs__run_id__documents__role__thumbnails__page__get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Document role.",
+              "title": "Role"
+            },
+            "description": "Document role."
+          },
+          {
+            "name": "page",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "description": "1-based PDF page number.",
+              "title": "Page"
+            },
+            "description": "1-based PDF page number."
+          },
+          {
+            "name": "index",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "1-based document index.",
+              "default": 1,
+              "title": "Index"
+            },
+            "description": "1-based document index."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "JPEG thumbnail image.",
+            "content": {
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Thumbnail not yet generated or page out of range.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/images": {
+      "get": {
+        "tags": [
+          "Evidence & Artifacts"
+        ],
+        "summary": "Get extracted image evidence manifest",
+        "description": "Return extracted DOCX evidence photos in source document order with KPI/milestone mappings, `is_unrelated` flags, and local `/api/runs/{run_id}/images/{source}/{index}` URLs. Extracts images lazily if `images.json` has not been created yet.",
+        "operationId": "run_images_api_runs__run_id__images_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Image evidence manifest.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImageEvidenceManifest"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/images/{source}/{image_index}": {
+      "get": {
+        "tags": [
+          "Evidence & Artifacts"
+        ],
+        "summary": "Fetch an extracted evidence image",
+        "description": "Serve an image extracted from a source DOCX file by source label (e.g. `support`, `report`) and 1-based index.",
+        "operationId": "run_image_api_runs__run_id__images__source___image_index__get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          },
+          {
+            "name": "source",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Image source key (e.g. `support`, `report`).",
+              "title": "Source"
+            },
+            "description": "Image source key (e.g. `support`, `report`)."
+          },
+          {
+            "name": "image_index",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "description": "1-based image index within the source document.",
+              "title": "Image Index"
+            },
+            "description": "1-based image index within the source document."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Extracted image binary.",
+            "content": {
+              "image/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Image manifest or image file not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/record": {
+      "get": {
+        "tags": [
+          "Evidence & Artifacts"
+        ],
+        "summary": "Get run provenance record",
+        "description": "Return `record.json` containing original filenames, file sizes, SHA-256 hashes, and extracted image records.",
+        "operationId": "run_record_api_runs__run_id__record_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Run provenance record (`record.json`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunRecordResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Record not yet generated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/documents/{role}/prep": {
+      "get": {
+        "tags": [
+          "Documents"
+        ],
+        "summary": "Get document finding locations and headings",
+        "description": "Ensure PDF conversion and return cached or freshly computed finding locations (`prep.json`, `PREP_VERSION=14`), including sentence/cell highlights, exact-value inner boxes, cross-page matches, per-evidence `evidence_locations[]`, and detected section headings.",
+        "operationId": "document_prep_api_runs__run_id__documents__role__prep_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          },
+          {
+            "name": "role",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Document role: `report_final`, `supporting_doc`, `proposal`, or `history`.",
+              "title": "Role"
+            },
+            "description": "Document role: `report_final`, `supporting_doc`, `proposal`, or `history`."
+          },
+          {
+            "name": "index",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "1-based document index.",
+              "default": 1,
+              "title": "Index"
+            },
+            "description": "1-based document index."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Prepared finding locations and headings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentPrepResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Document conversion or location indexing failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/cancel": {
+      "post": {
+        "tags": [
+          "Runs"
+        ],
+        "summary": "Cancel an active run",
+        "description": "Mark a `pending`, `uploading`, `running`, or `parsing` run as `cancelled`. Returns `ok: false` if the run is already terminal.",
+        "operationId": "cancel_run_api_runs__run_id__cancel_post",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cancel outcome.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CancelResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/requeue": {
+      "post": {
+        "tags": [
+          "Runs"
+        ],
+        "summary": "Requeue a run from stored documents",
+        "description": "Start a new workflow attempt (`attempt + 1`) reusing the same `request_uuid`, `output_mode`, and stored original `.docx` files without overwriting the prior run. Imported runs cannot be requeued.",
+        "operationId": "requeue_run_api_runs__run_id__requeue_post",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Completed, failed, or cancelled run identifier to requeue.",
+              "title": "Run Id"
+            },
+            "description": "Completed, failed, or cancelled run identifier to requeue."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "New requeued attempt started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunSubmitResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Imported runs cannot be requeued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Run or sibling attempt is still active, or stored DOCX files are missing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/history": {
+      "delete": {
+        "tags": [
+          "History & Health"
+        ],
+        "summary": "Delete all stored runs",
+        "description": "Clear the entire run history index and delete all run directories when no run is currently active.",
+        "operationId": "clear_history_api_history_delete",
+        "responses": {
+          "200": {
+            "description": "History cleared.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClearHistoryResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Cannot clear history while a run is active.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "History & Health"
+        ],
+        "summary": "List recent runs",
+        "description": "Return recent run index entries sorted newest first.",
+        "operationId": "list_history_api_history_get",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "description": "Maximum number of recent runs to return.",
+              "default": 50,
+              "title": "Limit"
+            },
+            "description": "Maximum number of recent runs to return."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Recent runs list.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/health": {
+      "get": {
+        "tags": [
+          "History & Health"
+        ],
+        "summary": "Check Dify connectivity and portal environment",
+        "description": "Probe `GET {DIFY_BASE_URL}/info` using `DIFY_API_KEY` and report static asset, runs directory, and LibreOffice status.",
+        "operationId": "health_check_api_health_get",
+        "responses": {
+          "200": {
+            "description": "Health check payload.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/runs/{run_id}/download": {
+      "get": {
+        "tags": [
+          "Evidence & Artifacts"
+        ],
+        "summary": "Download a run artifact file",
+        "description": "Download a top-level artifact from the run directory (e.g. `output.txt`, `response.json`, `final.json`, `result.json`, `output_meta.json`, `record.json`).",
+        "operationId": "download_artifact_api_runs__run_id__download_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          },
+          {
+            "name": "artifact",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Artifact filename within the run directory (basename only; path traversal is stripped).",
+              "examples": [
+                "output.txt",
+                "response.json",
+                "final.json",
+                "result.json"
+              ],
+              "default": "output.txt",
+              "title": "Artifact"
+            },
+            "description": "Artifact filename within the run directory (basename only; path traversal is stripped)."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Requested run artifact file.",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Artifact file not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Body_import_run_api_runs_import_post": {
+        "properties": {
+          "result_file": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "Result File",
+            "description": "Saved `final.json` or full Dify `response.json` (`.json`, max 5 MB)."
+          },
+          "report_document": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "Report Document",
+            "description": "Current operational report (`.docx`, optional)."
+          },
+          "report_proposal": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "Report Proposal",
+            "description": "Signed agreement or proposal (`.docx`, optional)."
+          },
+          "supporting_doc": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "Supporting Doc",
+            "description": "Supporting document (`.docx`, optional)."
+          },
+          "report_history": {
+            "items": {
+              "type": "string",
+              "contentMediaType": "application/octet-stream"
+            },
+            "type": "array",
+            "title": "Report History",
+            "description": "Previous operational reports (`.docx`, optional, multiple allowed).",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "result_file"
+        ],
+        "title": "Body_import_run_api_runs_import_post"
+      },
+      "Body_submit_run_api_runs_post": {
+        "properties": {
+          "report_document": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "Report Document",
+            "description": "Current operational report (`.docx`, required in UI; mapped to `report_final`)."
+          },
+          "report_proposal": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "Report Proposal",
+            "description": "Signed agreement or proposal (`.docx`, optional; mapped to `proposal`)."
+          },
+          "supporting_doc": {
+            "type": "string",
+            "contentMediaType": "application/octet-stream",
+            "title": "Supporting Doc",
+            "description": "Supporting evidence / photo schedules (`.docx`, optional; mapped to `supporting_doc`)."
+          },
+          "report_history": {
+            "items": {
+              "type": "string",
+              "contentMediaType": "application/octet-stream"
+            },
+            "type": "array",
+            "title": "Report History",
+            "description": "Zero or more previous operational reports (`.docx`, optional; mapped to `history`).",
+            "default": []
+          },
+          "output_mode": {
+            "type": "string",
+            "title": "Output Mode",
+            "description": "Workflow output mode forwarded to Dify (`json` or `human`).",
+            "default": "json",
+            "examples": [
+              "json",
+              "human"
+            ]
+          }
+        },
+        "type": "object",
+        "title": "Body_submit_run_api_runs_post"
+      },
+      "CancelResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "description": "Whether the active run was marked cancelled."
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason",
+            "description": "Reason when `ok` is `false`."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "title": "CancelResponse"
+      },
+      "ClearHistoryResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "description": "Operation success flag.",
+            "default": true
+          },
+          "deleted": {
+            "type": "integer",
+            "title": "Deleted",
+            "description": "Number of run records deleted."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "deleted"
+        ],
+        "title": "ClearHistoryResponse"
+      },
+      "DeleteResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "description": "Operation success flag.",
+            "default": true
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "title": "DeleteResponse"
+      },
+      "DocumentEntry": {
+        "properties": {
+          "role": {
+            "type": "string",
+            "title": "Role",
+            "description": "Document role: `report_final`, `supporting_doc`, `proposal`, or `history`."
+          },
+          "index": {
+            "type": "integer",
+            "title": "Index",
+            "description": "1-based document index (used for multiple `history` documents).",
+            "default": 1
+          },
+          "filename": {
+            "type": "string",
+            "title": "Filename",
+            "description": "Original uploaded filename."
+          },
+          "original": {
+            "type": "string",
+            "title": "Original",
+            "description": "Run-relative path to the stored `.docx` file."
+          },
+          "pdf": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pdf",
+            "description": "Run-relative path to the cached PDF once converted."
+          },
+          "pages": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages",
+            "description": "Converted PDF page count, if available."
+          },
+          "size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size",
+            "description": "Original file size in bytes."
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status",
+            "description": "Conversion status (e.g. `uploaded`, `ready`)."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "role",
+          "filename",
+          "original"
+        ],
+        "title": "DocumentEntry"
+      },
+      "DocumentListResponse": {
+        "properties": {
+          "documents": {
+            "items": {
+              "$ref": "#/components/schemas/DocumentEntry"
+            },
+            "type": "array",
+            "title": "Documents",
+            "description": "Stored documents for the run."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "title": "DocumentListResponse"
+      },
+      "DocumentPrepResponse": {
+        "properties": {
+          "role": {
+            "type": "string",
+            "title": "Role",
+            "description": "Document role."
+          },
+          "index": {
+            "type": "integer",
+            "title": "Index",
+            "description": "1-based document index.",
+            "default": 1
+          },
+          "version": {
+            "type": "integer",
+            "title": "Version",
+            "description": "Locator cache version (`PREP_VERSION`).",
+            "examples": [
+              14
+            ]
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status",
+            "description": "PDF conversion status."
+          },
+          "pages": {
+            "type": "integer",
+            "title": "Pages",
+            "description": "Total PDF pages."
+          },
+          "findings": {
+            "items": {
+              "$ref": "#/components/schemas/FindingLocation"
+            },
+            "type": "array",
+            "title": "Findings",
+            "description": "Located findings mapped to this document."
+          },
+          "headings": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Headings",
+            "description": "Detected section headings with page coordinates."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "role",
+          "version",
+          "pages"
+        ],
+        "title": "DocumentPrepResponse"
+      },
+      "ErrorResponse": {
+        "properties": {
+          "detail": {
+            "type": "string",
+            "title": "Detail",
+            "description": "Human-readable error detail."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "detail"
+        ],
+        "title": "ErrorResponse"
+      },
+      "EvidenceLocation": {
+        "properties": {
+          "evidence_index": {
+            "type": "integer",
+            "title": "Evidence Index",
+            "description": "0-based index into the finding's `evidence[]` array."
+          },
+          "section": {
+            "type": "string",
+            "title": "Section",
+            "description": "Section label from the evidence entry.",
+            "default": ""
+          },
+          "page": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page",
+            "description": "1-based inferred PDF page number, or `null` if unlocated."
+          },
+          "rects": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "array",
+            "title": "Rects",
+            "description": "Normalized `[x0, y0, x1, y1]` highlight rectangles (0..1)."
+          },
+          "value_rects": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "array",
+            "title": "Value Rects",
+            "description": "Normalized inner highlight rectangles for exact values."
+          },
+          "match_status": {
+            "type": "string",
+            "title": "Match Status",
+            "description": "Match quality: `exact`, `compact`, `approximate`, `section`, or `not_found`.",
+            "default": "not_found"
+          },
+          "highlight_mode": {
+            "type": "string",
+            "title": "Highlight Mode",
+            "description": "Highlight granularity: `sentence`, `cell`, `line`, or `section`.",
+            "default": "line"
+          },
+          "matched_text": {
+            "type": "string",
+            "title": "Matched Text",
+            "description": "PDF text matched for this evidence entry.",
+            "default": ""
+          },
+          "multi_page": {
+            "type": "boolean",
+            "title": "Multi Page",
+            "description": "True when the matched quote spans consecutive pages.",
+            "default": false
+          },
+          "split_across_cells": {
+            "type": "boolean",
+            "title": "Split Across Cells",
+            "description": "True when matched tokens span table cells.",
+            "default": false
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "evidence_index"
+        ],
+        "title": "EvidenceLocation"
+      },
+      "FindingLocation": {
+        "properties": {
+          "finding_index": {
+            "type": "integer",
+            "title": "Finding Index",
+            "description": "0-based index into `final.json` `findings[]`."
+          },
+          "check": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Check",
+            "description": "Rule ID (e.g. `A5`, `B7`, `F15`)."
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Severity",
+            "description": "Finding severity (`error` or `warning`)."
+          },
+          "page": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page",
+            "description": "Primary 1-based inferred PDF page number."
+          },
+          "rects": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "array",
+            "title": "Rects",
+            "description": "Primary normalized `[x0, y0, x1, y1]` highlight rectangles."
+          },
+          "value_rects": {
+            "items": {
+              "items": {
+                "type": "number"
+              },
+              "type": "array"
+            },
+            "type": "array",
+            "title": "Value Rects",
+            "description": "Primary normalized exact-value highlight rectangles."
+          },
+          "match_status": {
+            "type": "string",
+            "title": "Match Status",
+            "description": "Primary match quality.",
+            "default": "not_found"
+          },
+          "highlight_mode": {
+            "type": "string",
+            "title": "Highlight Mode",
+            "description": "Primary highlight mode.",
+            "default": "line"
+          },
+          "matched_text": {
+            "type": "string",
+            "title": "Matched Text",
+            "description": "Primary matched PDF text.",
+            "default": ""
+          },
+          "term": {
+            "type": "string",
+            "title": "Term",
+            "description": "Search term that produced the match.",
+            "default": ""
+          },
+          "value_text": {
+            "type": "string",
+            "title": "Value Text",
+            "description": "Matched exact value text, if any.",
+            "default": ""
+          },
+          "multi_page": {
+            "type": "boolean",
+            "title": "Multi Page",
+            "description": "True when the match spans pages.",
+            "default": false
+          },
+          "split_across_cells": {
+            "type": "boolean",
+            "title": "Split Across Cells",
+            "description": "True when the match spans table cells.",
+            "default": false
+          },
+          "evidence_locations": {
+            "items": {
+              "$ref": "#/components/schemas/EvidenceLocation"
+            },
+            "type": "array",
+            "title": "Evidence Locations",
+            "description": "Per-evidence location results for this role."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "finding_index"
+        ],
+        "title": "FindingLocation"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "type": "array",
+            "title": "Detail"
+          }
+        },
+        "type": "object",
+        "title": "HTTPValidationError"
+      },
+      "HealthResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "`ok` when Dify `/info` responds HTTP 200, otherwise `unavailable`."
+          },
+          "app_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "App Name",
+            "description": "Dify application name reported by `/v1/info`."
+          },
+          "workflow_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Mode",
+            "description": "Dify application mode (e.g. `workflow`)."
+          },
+          "static_dir": {
+            "type": "string",
+            "title": "Static Dir",
+            "description": "Resolved path to static assets directory."
+          },
+          "style_exists": {
+            "type": "boolean",
+            "title": "Style Exists",
+            "description": "Whether `static/style.css` exists."
+          },
+          "app_js_exists": {
+            "type": "boolean",
+            "title": "App Js Exists",
+            "description": "Whether `static/app.js` exists."
+          },
+          "asset_version": {
+            "type": "string",
+            "title": "Asset Version",
+            "description": "mtime-based static asset cache-buster token."
+          },
+          "runs_dir": {
+            "type": "string",
+            "title": "Runs Dir",
+            "description": "Resolved path to the runs storage directory."
+          },
+          "soffice_path": {
+            "type": "string",
+            "title": "Soffice Path",
+            "description": "Configured LibreOffice console binary path."
+          },
+          "soffice_exists": {
+            "type": "boolean",
+            "title": "Soffice Exists",
+            "description": "Whether `SOFFICE_PATH` exists on disk."
+          },
+          "cwd": {
+            "type": "string",
+            "title": "Cwd",
+            "description": "Current process working directory."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "status",
+          "static_dir",
+          "style_exists",
+          "app_js_exists",
+          "asset_version",
+          "runs_dir",
+          "soffice_path",
+          "soffice_exists",
+          "cwd"
+        ],
+        "title": "HealthResponse"
+      },
+      "HistoryResponse": {
+        "properties": {
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/RunSummary"
+            },
+            "type": "array",
+            "title": "Runs",
+            "description": "Recent runs sorted newest first."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "title": "HistoryResponse"
+      },
+      "ImageEvidenceManifest": {
+        "properties": {
+          "photos": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Photos",
+            "description": "Extracted evidence photos with KPI/milestone mapping and local `url`."
+          },
+          "excluded": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Excluded",
+            "description": "Excluded images reported by the workflow."
+          },
+          "unmapped": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Unmapped",
+            "description": "Unmapped images reported by the workflow."
+          },
+          "source_summary": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Source Summary",
+            "description": "Summary counts per image source."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "title": "ImageEvidenceManifest"
+      },
+      "RunDetailResponse": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "title": "Run Id",
+            "description": "Unique run identifier."
+          },
+          "request_uuid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Uuid",
+            "description": "Stable request UUID shared across requeue attempts."
+          },
+          "attempt": {
+            "type": "integer",
+            "title": "Attempt",
+            "description": "1-based attempt counter.",
+            "default": 1
+          },
+          "requeued_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requeued From",
+            "description": "Previous `run_id` if created via requeue."
+          },
+          "dify_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dify Run Id",
+            "description": "Dify `workflow_run_id` once returned."
+          },
+          "dify_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dify Task Id",
+            "description": "Dify `task_id` once returned."
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At",
+            "description": "Unix timestamp when the run was created."
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "Portal run status: `pending`, `uploading`, `running`, `parsing`, `completed`, `failed`, or `cancelled`."
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source",
+            "description": "Run origin: `workflow` or `import`.",
+            "default": "workflow"
+          },
+          "files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Files",
+            "description": "Original filenames attached to this run."
+          },
+          "doc_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doc Count",
+            "description": "Number of stored documents."
+          },
+          "output_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Mode",
+            "description": "Requested workflow `output_mode` (`json` or `human`)."
+          },
+          "finding_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finding Count",
+            "description": "Total findings count once parsed.",
+            "default": 0
+          },
+          "error_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Count",
+            "description": "Count of findings with `severity == 'error'`."
+          },
+          "warning_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warning Count",
+            "description": "Count of findings with `severity == 'warning'`."
+          },
+          "parse_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parse Error",
+            "description": "Output parser or runtime error message.",
+            "default": ""
+          },
+          "detail": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail",
+            "description": "Short human-readable status or failure summary."
+          },
+          "workflow_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Status",
+            "description": "Dify workflow status."
+          },
+          "workflow_error": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Error",
+            "description": "Dify workflow error detail."
+          },
+          "elapsed_sec": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Elapsed Sec",
+            "description": "Seconds elapsed since `created_at`."
+          },
+          "result": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result",
+            "description": "Contents of `result.json` (summary counts and parse metadata)."
+          },
+          "meta": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Meta",
+            "description": "Contents of `output_meta.json` (parser trace)."
+          },
+          "final": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Final",
+            "description": "Parsed `a6.full.v2` workflow payload (`final.json`)."
+          },
+          "has_response": {
+            "type": "boolean",
+            "title": "Has Response",
+            "description": "Whether raw `response.json` exists on disk.",
+            "default": false
+          },
+          "_workflow": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WorkflowSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Summary of the Dify workflow execution parsed from `response.json`."
+          },
+          "documents": {
+            "items": {
+              "$ref": "#/components/schemas/DocumentEntry"
+            },
+            "type": "array",
+            "title": "Documents",
+            "description": "Stored document manifest entries."
+          },
+          "hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hint",
+            "description": "UI progress/status hint for non-completed runs."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "run_id",
+          "status"
+        ],
+        "title": "RunDetailResponse"
+      },
+      "RunRecordResponse": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "title": "Run Id",
+            "description": "Run identifier."
+          },
+          "request_uuid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Uuid",
+            "description": "Stable request UUID."
+          },
+          "attempt": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attempt",
+            "description": "Attempt counter."
+          },
+          "requeued_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requeued From",
+            "description": "Prior run ID if requeued."
+          },
+          "dify_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dify Run Id",
+            "description": "Dify workflow run ID."
+          },
+          "dify_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dify Task Id",
+            "description": "Dify task ID."
+          },
+          "source": {
+            "type": "string",
+            "title": "Source",
+            "description": "`workflow` or `import`.",
+            "default": "workflow"
+          },
+          "result_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Source",
+            "description": "Original imported JSON filename, when `source == 'import'`."
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At",
+            "description": "Unix timestamp."
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status",
+            "description": "Run status."
+          },
+          "originals": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Originals",
+            "description": "Original uploaded files with byte size and SHA-256 hash."
+          },
+          "images": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Images",
+            "description": "Extracted image records."
+          },
+          "excluded_images": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Excluded Images",
+            "description": "Excluded image records."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "run_id"
+        ],
+        "title": "RunRecordResponse"
+      },
+      "RunSubmitResponse": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "title": "Run Id",
+            "description": "Unique run identifier (`<unix_ts>-<8hex>`).",
+            "examples": [
+              "1765790100-a1b2c3d4"
+            ]
+          },
+          "request_uuid": {
+            "type": "string",
+            "title": "Request Uuid",
+            "description": "Stable request UUID preserved across requeue attempts.",
+            "examples": [
+              "550e8400-e29b-41d4-a716-446655440000"
+            ]
+          },
+          "attempt": {
+            "type": "integer",
+            "title": "Attempt",
+            "description": "1-based attempt counter for this `request_uuid`.",
+            "examples": [
+              1
+            ]
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "run_id",
+          "request_uuid",
+          "attempt"
+        ],
+        "title": "RunSubmitResponse"
+      },
+      "RunSummary": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "title": "Run Id",
+            "description": "Unique run identifier."
+          },
+          "request_uuid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Uuid",
+            "description": "Stable request UUID shared across requeue attempts."
+          },
+          "attempt": {
+            "type": "integer",
+            "title": "Attempt",
+            "description": "1-based attempt counter.",
+            "default": 1
+          },
+          "requeued_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requeued From",
+            "description": "Previous `run_id` if created via requeue."
+          },
+          "dify_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dify Run Id",
+            "description": "Dify `workflow_run_id` once returned."
+          },
+          "dify_task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dify Task Id",
+            "description": "Dify `task_id` once returned."
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At",
+            "description": "Unix timestamp when the run was created."
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "Portal run status: `pending`, `uploading`, `running`, `parsing`, `completed`, `failed`, or `cancelled`."
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source",
+            "description": "Run origin: `workflow` or `import`.",
+            "default": "workflow"
+          },
+          "files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Files",
+            "description": "Original filenames attached to this run."
+          },
+          "doc_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Doc Count",
+            "description": "Number of stored documents."
+          },
+          "output_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Mode",
+            "description": "Requested workflow `output_mode` (`json` or `human`)."
+          },
+          "finding_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finding Count",
+            "description": "Total findings count once parsed.",
+            "default": 0
+          },
+          "error_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Count",
+            "description": "Count of findings with `severity == 'error'`."
+          },
+          "warning_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Warning Count",
+            "description": "Count of findings with `severity == 'warning'`."
+          },
+          "parse_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parse Error",
+            "description": "Output parser or runtime error message.",
+            "default": ""
+          },
+          "detail": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail",
+            "description": "Short human-readable status or failure summary."
+          },
+          "workflow_status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Status",
+            "description": "Dify workflow status."
+          },
+          "workflow_error": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Error",
+            "description": "Dify workflow error detail."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "run_id",
+          "status"
+        ],
+        "title": "RunSummary"
+      },
+      "ValidationError": {
+        "properties": {
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "type": "array",
+            "title": "Location"
+          },
+          "msg": {
+            "type": "string",
+            "title": "Message"
+          },
+          "type": {
+            "type": "string",
+            "title": "Error Type"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "ctx": {
+            "type": "object",
+            "title": "Context"
+          }
+        },
+        "type": "object",
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError"
+      },
+      "WorkflowSummary": {
+        "properties": {
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id",
+            "description": "Dify workflow run ID."
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status",
+            "description": "Dify workflow execution status (e.g. `succeeded`, `failed`)."
+          },
+          "elapsed_time": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Elapsed Time",
+            "description": "Dify workflow execution duration in seconds."
+          },
+          "total_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Tokens",
+            "description": "Total LLM tokens reported by Dify."
+          },
+          "error": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error",
+            "description": "Workflow error message or object, if failed."
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "title": "WorkflowSummary"
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "Portal",
+      "description": "Web UI shell served by FastAPI with cache-busted static assets."
+    },
+    {
+      "name": "Runs",
+      "description": "Submit `.docx` packages to the A6 Dify workflow (`A6v0.2.0` / `A6(ollama)`), import saved JSON results for offline debugging, poll status, cancel, requeue, or delete runs."
+    },
+    {
+      "name": "Documents",
+      "description": "Access stored source `.docx` files, LibreOffice-converted PDFs, page thumbnails, and PyMuPDF sentence/per-evidence finding location payloads (`prep.json`, `PREP_VERSION=14`)."
+    },
+    {
+      "name": "Evidence & Artifacts",
+      "description": "Inspect extracted DOCX evidence images, provenance records (`record.json` with SHA-256 hashes), and downloadable raw workflow artifacts (`output.txt`, `response.json`, `final.json`, `result.json`)."
+    },
+    {
+      "name": "History & Health",
+      "description": "Manage the recent run ledger and inspect Dify connectivity and LibreOffice availability."
+    }
+  ]
+}

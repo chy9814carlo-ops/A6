@@ -9,8 +9,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Path as PathParam, Query
 from fastapi.responses import JSONResponse, HTMLResponse, FileResponse
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.staticfiles import StaticFiles
 
 from ui import documents
@@ -23,7 +24,220 @@ from ui.parsing import extract_output
 from ui.storage import RunStorage
 
 
-app = FastAPI(title="A6 Report Portal")
+_OPENAPI_TAGS = [
+    {
+        "name": "Portal",
+        "description": "Web UI shell served by FastAPI with cache-busted static assets.",
+    },
+    {
+        "name": "Runs",
+        "description": (
+            "Submit `.docx` packages to the A6 Dify workflow (`A6v0.2.0` / `A6(ollama)`), "
+            "import saved JSON results for offline debugging, poll status, cancel, requeue, or delete runs."
+        ),
+    },
+    {
+        "name": "Documents",
+        "description": (
+            "Access stored source `.docx` files, LibreOffice-converted PDFs, page thumbnails, "
+            "and PyMuPDF sentence/per-evidence finding location payloads (`prep.json`, `PREP_VERSION=14`)."
+        ),
+    },
+    {
+        "name": "Evidence & Artifacts",
+        "description": (
+            "Inspect extracted DOCX evidence images, provenance records (`record.json` with SHA-256 hashes), "
+            "and downloadable raw workflow artifacts (`output.txt`, `response.json`, `final.json`, `result.json`)."
+        ),
+    },
+    {
+        "name": "History & Health",
+        "description": "Manage the recent run ledger and inspect Dify connectivity and LibreOffice availability.",
+    },
+]
+
+app = FastAPI(
+    title="A6 Report Portal",
+    version="0.1.0",
+    description=(
+        "FastAPI portal for submitting `.docx` operational report packages to the local "
+        "**A6 (`A6v0.2.0` / `A6(ollama)`)** Dify workflow, polling run progress, and reviewing "
+        "rule-grouped findings with LibreOffice PDF conversion, cross-page/per-evidence sentence "
+        "highlighting, and extracted image evidence."
+    ),
+    openapi_tags=_OPENAPI_TAGS,
+)
+
+
+# ── OpenAPI response models (extra fields preserved) ───────────────
+
+class _OpenModel(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+
+class ErrorResponse(_OpenModel):
+    detail: str = Field(..., description="Human-readable error detail.")
+
+
+class RunSubmitResponse(_OpenModel):
+    run_id: str = Field(..., description="Unique run identifier (`<unix_ts>-<8hex>`).", examples=["1765790100-a1b2c3d4"])
+    request_uuid: str = Field(..., description="Stable request UUID preserved across requeue attempts.", examples=["550e8400-e29b-41d4-a716-446655440000"])
+    attempt: int = Field(..., description="1-based attempt counter for this `request_uuid`.", examples=[1])
+
+
+class DocumentEntry(_OpenModel):
+    role: str = Field(..., description="Document role: `report_final`, `supporting_doc`, `proposal`, or `history`.")
+    index: int = Field(1, description="1-based document index (used for multiple `history` documents).")
+    filename: str = Field(..., description="Original uploaded filename.")
+    original: str = Field(..., description="Run-relative path to the stored `.docx` file.")
+    pdf: Optional[str] = Field(None, description="Run-relative path to the cached PDF once converted.")
+    pages: Optional[int] = Field(None, description="Converted PDF page count, if available.")
+    size: Optional[int] = Field(None, description="Original file size in bytes.")
+    status: Optional[str] = Field(None, description="Conversion status (e.g. `uploaded`, `ready`).")
+
+
+class DocumentListResponse(_OpenModel):
+    documents: List[DocumentEntry] = Field(default_factory=list, description="Stored documents for the run.")
+
+
+class WorkflowSummary(_OpenModel):
+    run_id: Optional[str] = Field(None, description="Dify workflow run ID.")
+    status: Optional[str] = Field(None, description="Dify workflow execution status (e.g. `succeeded`, `failed`).")
+    elapsed_time: Optional[float] = Field(None, description="Dify workflow execution duration in seconds.")
+    total_tokens: Optional[int] = Field(None, description="Total LLM tokens reported by Dify.")
+    error: Optional[Any] = Field(None, description="Workflow error message or object, if failed.")
+
+
+class RunSummary(_OpenModel):
+    run_id: str = Field(..., description="Unique run identifier.")
+    request_uuid: Optional[str] = Field(None, description="Stable request UUID shared across requeue attempts.")
+    attempt: int = Field(1, description="1-based attempt counter.")
+    requeued_from: Optional[str] = Field(None, description="Previous `run_id` if created via requeue.")
+    dify_run_id: Optional[str] = Field(None, description="Dify `workflow_run_id` once returned.")
+    dify_task_id: Optional[str] = Field(None, description="Dify `task_id` once returned.")
+    created_at: Optional[float] = Field(None, description="Unix timestamp when the run was created.")
+    status: str = Field(..., description="Portal run status: `pending`, `uploading`, `running`, `parsing`, `completed`, `failed`, or `cancelled`.")
+    source: Optional[str] = Field("workflow", description="Run origin: `workflow` or `import`.")
+    files: List[str] = Field(default_factory=list, description="Original filenames attached to this run.")
+    doc_count: Optional[int] = Field(None, description="Number of stored documents.")
+    output_mode: Optional[str] = Field(None, description="Requested workflow `output_mode` (`json` or `human`).")
+    finding_count: Optional[int] = Field(0, description="Total findings count once parsed.")
+    error_count: Optional[int] = Field(None, description="Count of findings with `severity == 'error'`.")
+    warning_count: Optional[int] = Field(None, description="Count of findings with `severity == 'warning'`.")
+    parse_error: Optional[str] = Field("", description="Output parser or runtime error message.")
+    detail: Optional[Any] = Field(None, description="Short human-readable status or failure summary.")
+    workflow_status: Optional[str] = Field(None, description="Dify workflow status.")
+    workflow_error: Optional[Any] = Field(None, description="Dify workflow error detail.")
+
+
+class RunDetailResponse(RunSummary):
+    elapsed_sec: Optional[float] = Field(None, description="Seconds elapsed since `created_at`.")
+    result: Optional[Dict[str, Any]] = Field(None, description="Contents of `result.json` (summary counts and parse metadata).")
+    meta: Optional[Dict[str, Any]] = Field(None, description="Contents of `output_meta.json` (parser trace).")
+    final: Optional[Dict[str, Any]] = Field(None, description="Parsed `a6.full.v2` workflow payload (`final.json`).")
+    has_response: bool = Field(False, description="Whether raw `response.json` exists on disk.")
+    workflow: Optional[WorkflowSummary] = Field(
+        None,
+        alias="_workflow",
+        description="Summary of the Dify workflow execution parsed from `response.json`.",
+    )
+    documents: List[DocumentEntry] = Field(default_factory=list, description="Stored document manifest entries.")
+    hint: Optional[str] = Field(None, description="UI progress/status hint for non-completed runs.")
+
+
+class EvidenceLocation(_OpenModel):
+    evidence_index: int = Field(..., description="0-based index into the finding's `evidence[]` array.")
+    section: str = Field("", description="Section label from the evidence entry.")
+    page: Optional[int] = Field(None, description="1-based inferred PDF page number, or `null` if unlocated.")
+    rects: List[List[float]] = Field(default_factory=list, description="Normalized `[x0, y0, x1, y1]` highlight rectangles (0..1).")
+    value_rects: List[List[float]] = Field(default_factory=list, description="Normalized inner highlight rectangles for exact values.")
+    match_status: str = Field("not_found", description="Match quality: `exact`, `compact`, `approximate`, `section`, or `not_found`.")
+    highlight_mode: str = Field("line", description="Highlight granularity: `sentence`, `cell`, `line`, or `section`.")
+    matched_text: str = Field("", description="PDF text matched for this evidence entry.")
+    multi_page: bool = Field(False, description="True when the matched quote spans consecutive pages.")
+    split_across_cells: bool = Field(False, description="True when matched tokens span table cells.")
+
+
+class FindingLocation(_OpenModel):
+    finding_index: int = Field(..., description="0-based index into `final.json` `findings[]`.")
+    check: Optional[str] = Field(None, description="Rule ID (e.g. `A5`, `B7`, `F15`).")
+    severity: Optional[str] = Field(None, description="Finding severity (`error` or `warning`).")
+    page: Optional[int] = Field(None, description="Primary 1-based inferred PDF page number.")
+    rects: List[List[float]] = Field(default_factory=list, description="Primary normalized `[x0, y0, x1, y1]` highlight rectangles.")
+    value_rects: List[List[float]] = Field(default_factory=list, description="Primary normalized exact-value highlight rectangles.")
+    match_status: str = Field("not_found", description="Primary match quality.")
+    highlight_mode: str = Field("line", description="Primary highlight mode.")
+    matched_text: str = Field("", description="Primary matched PDF text.")
+    term: str = Field("", description="Search term that produced the match.")
+    value_text: str = Field("", description="Matched exact value text, if any.")
+    multi_page: bool = Field(False, description="True when the match spans pages.")
+    split_across_cells: bool = Field(False, description="True when the match spans table cells.")
+    evidence_locations: List[EvidenceLocation] = Field(default_factory=list, description="Per-evidence location results for this role.")
+
+
+class DocumentPrepResponse(_OpenModel):
+    role: str = Field(..., description="Document role.")
+    index: int = Field(1, description="1-based document index.")
+    version: int = Field(..., description="Locator cache version (`PREP_VERSION`).", examples=[14])
+    status: Optional[str] = Field(None, description="PDF conversion status.")
+    pages: int = Field(..., description="Total PDF pages.")
+    findings: List[FindingLocation] = Field(default_factory=list, description="Located findings mapped to this document.")
+    headings: List[Dict[str, Any]] = Field(default_factory=list, description="Detected section headings with page coordinates.")
+
+
+class ImageEvidenceManifest(_OpenModel):
+    photos: List[Dict[str, Any]] = Field(default_factory=list, description="Extracted evidence photos with KPI/milestone mapping and local `url`.")
+    excluded: List[Dict[str, Any]] = Field(default_factory=list, description="Excluded images reported by the workflow.")
+    unmapped: List[Dict[str, Any]] = Field(default_factory=list, description="Unmapped images reported by the workflow.")
+    source_summary: Dict[str, Any] = Field(default_factory=dict, description="Summary counts per image source.")
+
+
+class RunRecordResponse(_OpenModel):
+    run_id: str = Field(..., description="Run identifier.")
+    request_uuid: Optional[str] = Field(None, description="Stable request UUID.")
+    attempt: Optional[int] = Field(None, description="Attempt counter.")
+    requeued_from: Optional[str] = Field(None, description="Prior run ID if requeued.")
+    dify_run_id: Optional[str] = Field(None, description="Dify workflow run ID.")
+    dify_task_id: Optional[str] = Field(None, description="Dify task ID.")
+    source: str = Field("workflow", description="`workflow` or `import`.")
+    result_source: Optional[str] = Field(None, description="Original imported JSON filename, when `source == 'import'`.")
+    created_at: Optional[float] = Field(None, description="Unix timestamp.")
+    status: Optional[str] = Field(None, description="Run status.")
+    originals: List[Dict[str, Any]] = Field(default_factory=list, description="Original uploaded files with byte size and SHA-256 hash.")
+    images: List[Dict[str, Any]] = Field(default_factory=list, description="Extracted image records.")
+    excluded_images: List[Dict[str, Any]] = Field(default_factory=list, description="Excluded image records.")
+
+
+class CancelResponse(_OpenModel):
+    ok: bool = Field(..., description="Whether the active run was marked cancelled.")
+    reason: Optional[str] = Field(None, description="Reason when `ok` is `false`.")
+
+
+class DeleteResponse(_OpenModel):
+    ok: bool = Field(True, description="Operation success flag.")
+
+
+class ClearHistoryResponse(_OpenModel):
+    ok: bool = Field(True, description="Operation success flag.")
+    deleted: int = Field(..., description="Number of run records deleted.")
+
+
+class HistoryResponse(_OpenModel):
+    runs: List[RunSummary] = Field(default_factory=list, description="Recent runs sorted newest first.")
+
+
+class HealthResponse(_OpenModel):
+    status: str = Field(..., description="`ok` when Dify `/info` responds HTTP 200, otherwise `unavailable`.")
+    app_name: Optional[str] = Field(None, description="Dify application name reported by `/v1/info`.")
+    workflow_mode: Optional[str] = Field(None, description="Dify application mode (e.g. `workflow`).")
+    static_dir: str = Field(..., description="Resolved path to static assets directory.")
+    style_exists: bool = Field(..., description="Whether `static/style.css` exists.")
+    app_js_exists: bool = Field(..., description="Whether `static/app.js` exists.")
+    asset_version: str = Field(..., description="mtime-based static asset cache-buster token.")
+    runs_dir: str = Field(..., description="Resolved path to the runs storage directory.")
+    soffice_path: str = Field(..., description="Configured LibreOffice console binary path.")
+    soffice_exists: bool = Field(..., description="Whether `SOFFICE_PATH` exists on disk.")
+    cwd: str = Field(..., description="Current process working directory.")
 
 storage = RunStorage(RUNS_DIR)
 manager = JobManager(storage)
@@ -100,7 +314,13 @@ def _start_workflow_run(
 
 # ── Routes ─────────────────────────────────────────────────────────
 
-@app.get("/", response_class=HTMLResponse)
+@app.get(
+    "/",
+    response_class=HTMLResponse,
+    tags=["Portal"],
+    summary="Serve portal web UI",
+    description="Return the single-page A6 portal HTML with mtime cache-busted static CSS/JS links.",
+)
 async def index():
     tpl = Path(__file__).parent / "templates" / "index.html"
     html = tpl.read_text(encoding="utf-8")
@@ -113,13 +333,41 @@ async def index():
     )
 
 
-@app.post("/api/runs")
+@app.post(
+    "/api/runs",
+    tags=["Runs"],
+    summary="Submit documents for workflow review",
+    description=(
+        "Upload one or more `.docx` files via `multipart/form-data`, store the originals on disk, "
+        "and start a background Dify workflow run (`blocking` mode). At least one `.docx` file is required."
+    ),
+    responses={
+        200: {"model": RunSubmitResponse, "description": "Workflow run queued."},
+        400: {"model": ErrorResponse, "description": "Non-`.docx` file supplied or no files uploaded."},
+    },
+)
 async def submit_run(
-    report_document: UploadFile = File(None),
-    report_proposal: UploadFile = File(None),
-    supporting_doc: UploadFile = File(None),
-    report_history: List[UploadFile] = File(default=[]),
-    output_mode: str = Form("json"),
+    report_document: UploadFile = File(
+        None,
+        description="Current operational report (`.docx`, required in UI; mapped to `report_final`).",
+    ),
+    report_proposal: UploadFile = File(
+        None,
+        description="Signed agreement or proposal (`.docx`, optional; mapped to `proposal`).",
+    ),
+    supporting_doc: UploadFile = File(
+        None,
+        description="Supporting evidence / photo schedules (`.docx`, optional; mapped to `supporting_doc`).",
+    ),
+    report_history: List[UploadFile] = File(
+        default=[],
+        description="Zero or more previous operational reports (`.docx`, optional; mapped to `history`).",
+    ),
+    output_mode: str = Form(
+        "json",
+        description="Workflow output mode forwarded to Dify (`json` or `human`).",
+        examples=["json", "human"],
+    ),
 ):
     _validate_docx(report_document, "report_document")
     _validate_docx(report_proposal, "report_proposal")
@@ -149,13 +397,42 @@ async def submit_run(
     return {"run_id": run_id, "request_uuid": request_uuid, "attempt": 1}
 
 
-@app.post("/api/runs/import")
+@app.post(
+    "/api/runs/import",
+    tags=["Runs"],
+    summary="Import saved workflow result (debug)",
+    description=(
+        "Create a completed run offline from an existing `final.json` or full Dify `response.json` "
+        "(up to 5 MB) plus optional `.docx` documents, without calling Dify. Triggers background "
+        "PDF conversion, image extraction, thumbnail generation, and finding location warm-up."
+    ),
+    responses={
+        200: {"model": RunSubmitResponse, "description": "Imported run created."},
+        400: {"model": ErrorResponse, "description": "Invalid JSON, missing `findings` array, or non-`.docx` upload."},
+        413: {"model": ErrorResponse, "description": "`result_file` exceeds the 5 MB limit."},
+    },
+)
 async def import_run(
-    result_file: UploadFile = File(...),
-    report_document: UploadFile = File(None),
-    report_proposal: UploadFile = File(None),
-    supporting_doc: UploadFile = File(None),
-    report_history: List[UploadFile] = File(default=[]),
+    result_file: UploadFile = File(
+        ...,
+        description="Saved `final.json` or full Dify `response.json` (`.json`, max 5 MB).",
+    ),
+    report_document: UploadFile = File(
+        None,
+        description="Current operational report (`.docx`, optional).",
+    ),
+    report_proposal: UploadFile = File(
+        None,
+        description="Signed agreement or proposal (`.docx`, optional).",
+    ),
+    supporting_doc: UploadFile = File(
+        None,
+        description="Supporting document (`.docx`, optional).",
+    ),
+    report_history: List[UploadFile] = File(
+        default=[],
+        description="Previous operational reports (`.docx`, optional, multiple allowed).",
+    ),
 ):
     """Create a completed run from an existing final.json / Dify response.json."""
     if not (result_file.filename or "").lower().endswith(".json"):
@@ -268,8 +545,23 @@ async def import_run(
     return {"run_id": run_id, "request_uuid": request_uuid, "attempt": 1}
 
 
-@app.get("/api/runs/{run_id}")
-async def get_run(run_id: str):
+@app.get(
+    "/api/runs/{run_id}",
+    tags=["Runs"],
+    summary="Get run status and results",
+    description=(
+        "Return full run metadata, elapsed time, parsed `result.json` / `output_meta.json` / `final.json`, "
+        "workflow error summary (`_workflow`, `workflow_status`, `workflow_error`, `has_response`), "
+        "stored documents list, and UI status hint."
+    ),
+    responses={
+        200: {"model": RunDetailResponse, "description": "Run status and artifacts."},
+        404: {"model": ErrorResponse, "description": "Run not found."},
+    },
+)
+async def get_run(
+    run_id: str = PathParam(..., description="Run identifier returned by `POST /api/runs` or `POST /api/runs/import`."),
+):
     info: Dict[str, Any] = storage.get(run_id) or {}
     if not info:
         raise HTTPException(404, "Run not found.")
@@ -332,15 +624,43 @@ async def get_run(run_id: str):
     return JSONResponse(content=out)
 
 
-@app.get("/api/runs/{run_id}/documents")
-async def list_run_documents(run_id: str):
+@app.get(
+    "/api/runs/{run_id}/documents",
+    tags=["Documents"],
+    summary="List stored documents for a run",
+    description="Return the stored document manifest (`report_final`, `supporting_doc`, `proposal`, `history`) for a run.",
+    responses={
+        200: {"model": DocumentListResponse, "description": "Stored document list."},
+        404: {"model": ErrorResponse, "description": "Run not found."},
+    },
+)
+async def list_run_documents(
+    run_id: str = PathParam(..., description="Run identifier."),
+):
     if not storage.get(run_id):
         raise HTTPException(404, "Run not found.")
     return {"documents": documents.list_documents(_run_dir(run_id))}
 
 
-@app.get("/api/runs/{run_id}/documents/{role}/original")
-async def download_original(run_id: str, role: str, index: int = Query(1)):
+@app.get(
+    "/api/runs/{run_id}/documents/{role}/original",
+    response_class=FileResponse,
+    tags=["Documents"],
+    summary="Download original uploaded DOCX",
+    description="Download the stored original `.docx` file for the specified document role and 1-based index.",
+    responses={
+        200: {
+            "content": {_DOCX_MIME: {"schema": {"type": "string", "format": "binary"}}},
+            "description": "Original `.docx` file.",
+        },
+        404: {"model": ErrorResponse, "description": "Document entry or original file missing."},
+    },
+)
+async def download_original(
+    run_id: str = PathParam(..., description="Run identifier."),
+    role: str = PathParam(..., description="Document role: `report_final`, `supporting_doc`, `proposal`, or `history`."),
+    index: int = Query(1, description="1-based index (used when multiple `history` documents exist)."),
+):
     entry = documents.get_document(_run_dir(run_id), role, index)
     if not entry:
         raise HTTPException(404, "Document not found.")
@@ -351,8 +671,25 @@ async def download_original(run_id: str, role: str, index: int = Query(1)):
                         filename=entry.get("filename") or path.name)
 
 
-@app.get("/api/runs/{run_id}/documents/{role}/pdf")
-async def download_pdf(run_id: str, role: str, index: int = Query(1)):
+@app.get(
+    "/api/runs/{run_id}/documents/{role}/pdf",
+    response_class=FileResponse,
+    tags=["Documents"],
+    summary="Get converted PDF for a document",
+    description="Return the cached LibreOffice-converted PDF for the given document role, converting on demand if needed.",
+    responses={
+        200: {
+            "content": {"application/pdf": {"schema": {"type": "string", "format": "binary"}}},
+            "description": "Converted PDF document.",
+        },
+        500: {"model": ErrorResponse, "description": "LibreOffice PDF conversion failed."},
+    },
+)
+async def download_pdf(
+    run_id: str = PathParam(..., description="Run identifier."),
+    role: str = PathParam(..., description="Document role: `report_final`, `supporting_doc`, `proposal`, or `history`."),
+    index: int = Query(1, description="1-based document index."),
+):
     try:
         entry = documents.ensure_pdf(_run_dir(run_id), role, index)
     except Exception as exc:
@@ -366,12 +703,25 @@ async def download_pdf(run_id: str, role: str, index: int = Query(1)):
     )
 
 
-@app.get("/api/runs/{run_id}/documents/{role}/thumbnails/{page}")
+@app.get(
+    "/api/runs/{run_id}/documents/{role}/thumbnails/{page}",
+    response_class=FileResponse,
+    tags=["Documents"],
+    summary="Get pre-generated page thumbnail",
+    description="Return the pre-generated JPEG thumbnail for a 1-based PDF page number.",
+    responses={
+        200: {
+            "content": {"image/jpeg": {"schema": {"type": "string", "format": "binary"}}},
+            "description": "JPEG thumbnail image.",
+        },
+        404: {"model": ErrorResponse, "description": "Thumbnail not yet generated or page out of range."},
+    },
+)
 async def document_thumbnail(
-    run_id: str,
-    role: str,
-    page: int,
-    index: int = Query(1),
+    run_id: str = PathParam(..., description="Run identifier."),
+    role: str = PathParam(..., description="Document role."),
+    page: int = PathParam(..., description="1-based PDF page number."),
+    index: int = Query(1, description="1-based document index."),
 ):
     run_dir = _run_dir(run_id)
     path = run_dir / "thumbnails" / f"{role}_{index:03d}" / f"{page:03d}.jpg"
@@ -384,8 +734,23 @@ async def document_thumbnail(
     )
 
 
-@app.get("/api/runs/{run_id}/images")
-async def run_images(run_id: str):
+@app.get(
+    "/api/runs/{run_id}/images",
+    tags=["Evidence & Artifacts"],
+    summary="Get extracted image evidence manifest",
+    description=(
+        "Return extracted DOCX evidence photos in source document order with KPI/milestone mappings, "
+        "`is_unrelated` flags, and local `/api/runs/{run_id}/images/{source}/{index}` URLs. "
+        "Extracts images lazily if `images.json` has not been created yet."
+    ),
+    responses={
+        200: {"model": ImageEvidenceManifest, "description": "Image evidence manifest."},
+        404: {"model": ErrorResponse, "description": "Run not found."},
+    },
+)
+async def run_images(
+    run_id: str = PathParam(..., description="Run identifier."),
+):
     if not storage.get(run_id):
         raise HTTPException(404, "Run not found.")
     run_dir = _run_dir(run_id)
@@ -412,8 +777,25 @@ async def run_images(run_id: str):
     return payload
 
 
-@app.get("/api/runs/{run_id}/images/{source}/{image_index}")
-async def run_image(run_id: str, source: str, image_index: int):
+@app.get(
+    "/api/runs/{run_id}/images/{source}/{image_index}",
+    response_class=FileResponse,
+    tags=["Evidence & Artifacts"],
+    summary="Fetch an extracted evidence image",
+    description="Serve an image extracted from a source DOCX file by source label (e.g. `support`, `report`) and 1-based index.",
+    responses={
+        200: {
+            "content": {"image/*": {"schema": {"type": "string", "format": "binary"}}},
+            "description": "Extracted image binary.",
+        },
+        404: {"model": ErrorResponse, "description": "Image manifest or image file not found."},
+    },
+)
+async def run_image(
+    run_id: str = PathParam(..., description="Run identifier."),
+    source: str = PathParam(..., description="Image source key (e.g. `support`, `report`)."),
+    image_index: int = PathParam(..., description="1-based image index within the source document."),
+):
     run_dir = _run_dir(run_id)
     manifest_path = run_dir / "images.json"
     if not manifest_path.exists():
@@ -438,16 +820,45 @@ async def run_image(run_id: str, source: str, image_index: int):
     )
 
 
-@app.get("/api/runs/{run_id}/record")
-async def run_record(run_id: str):
+@app.get(
+    "/api/runs/{run_id}/record",
+    tags=["Evidence & Artifacts"],
+    summary="Get run provenance record",
+    description="Return `record.json` containing original filenames, file sizes, SHA-256 hashes, and extracted image records.",
+    responses={
+        200: {"model": RunRecordResponse, "description": "Run provenance record (`record.json`)."},
+        404: {"model": ErrorResponse, "description": "Record not yet generated."},
+    },
+)
+async def run_record(
+    run_id: str = PathParam(..., description="Run identifier."),
+):
     path = _run_dir(run_id) / "record.json"
     if not path.exists():
         raise HTTPException(404, "Record not ready.")
     return FileResponse(str(path), media_type="application/json")
 
 
-@app.get("/api/runs/{run_id}/documents/{role}/prep")
-async def document_prep(run_id: str, role: str, index: int = Query(1)):
+@app.get(
+    "/api/runs/{run_id}/documents/{role}/prep",
+    tags=["Documents"],
+    summary="Get document finding locations and headings",
+    description=(
+        "Ensure PDF conversion and return cached or freshly computed finding locations (`prep.json`, "
+        "`PREP_VERSION=14`), including sentence/cell highlights, exact-value inner boxes, cross-page "
+        "matches, per-evidence `evidence_locations[]`, and detected section headings."
+    ),
+    responses={
+        200: {"model": DocumentPrepResponse, "description": "Prepared finding locations and headings."},
+        404: {"model": ErrorResponse, "description": "Run not found."},
+        500: {"model": ErrorResponse, "description": "Document conversion or location indexing failed."},
+    },
+)
+async def document_prep(
+    run_id: str = PathParam(..., description="Run identifier."),
+    role: str = PathParam(..., description="Document role: `report_final`, `supporting_doc`, `proposal`, or `history`."),
+    index: int = Query(1, description="1-based document index."),
+):
     if not storage.get(run_id):
         raise HTTPException(404, "Run not found.")
     try:
@@ -456,8 +867,19 @@ async def document_prep(run_id: str, role: str, index: int = Query(1)):
         raise HTTPException(500, f"{type(exc).__name__}: {exc}")
 
 
-@app.post("/api/runs/{run_id}/cancel")
-async def cancel_run(run_id: str):
+@app.post(
+    "/api/runs/{run_id}/cancel",
+    tags=["Runs"],
+    summary="Cancel an active run",
+    description="Mark a `pending`, `uploading`, `running`, or `parsing` run as `cancelled`. Returns `ok: false` if the run is already terminal.",
+    responses={
+        200: {"model": CancelResponse, "description": "Cancel outcome."},
+        404: {"model": ErrorResponse, "description": "Run not found."},
+    },
+)
+async def cancel_run(
+    run_id: str = PathParam(..., description="Run identifier."),
+):
     info = storage.get(run_id)
     if not info:
         raise HTTPException(404, "Run not found.")
@@ -468,8 +890,24 @@ async def cancel_run(run_id: str):
     return {"ok": False, "reason": f"cannot cancel a {status} run"}
 
 
-@app.post("/api/runs/{run_id}/requeue")
-async def requeue_run(run_id: str):
+@app.post(
+    "/api/runs/{run_id}/requeue",
+    tags=["Runs"],
+    summary="Requeue a run from stored documents",
+    description=(
+        "Start a new workflow attempt (`attempt + 1`) reusing the same `request_uuid`, `output_mode`, "
+        "and stored original `.docx` files without overwriting the prior run. Imported runs cannot be requeued."
+    ),
+    responses={
+        200: {"model": RunSubmitResponse, "description": "New requeued attempt started."},
+        400: {"model": ErrorResponse, "description": "Imported runs cannot be requeued."},
+        404: {"model": ErrorResponse, "description": "Run not found."},
+        409: {"model": ErrorResponse, "description": "Run or sibling attempt is still active, or stored DOCX files are missing."},
+    },
+)
+async def requeue_run(
+    run_id: str = PathParam(..., description="Completed, failed, or cancelled run identifier to requeue."),
+):
     with _REQUEUE_LOCK:
         info = storage.get(run_id)
         if not info:
@@ -548,8 +986,20 @@ async def requeue_run(run_id: str):
     return {"run_id": new_id, "request_uuid": request_uuid, "attempt": attempt + 1}
 
 
-@app.delete("/api/runs/{run_id}")
-async def delete_run(run_id: str):
+@app.delete(
+    "/api/runs/{run_id}",
+    tags=["Runs"],
+    summary="Delete a run and its stored files",
+    description="Remove a non-active run entry from `_runs.json` and recursively delete its run directory.",
+    responses={
+        200: {"model": DeleteResponse, "description": "Run deleted."},
+        404: {"model": ErrorResponse, "description": "Run not found."},
+        409: {"model": ErrorResponse, "description": "Cannot delete an active run."},
+    },
+)
+async def delete_run(
+    run_id: str = PathParam(..., description="Run identifier."),
+):
     info = storage.get(run_id)
     if not info:
         raise HTTPException(404, "Run not found.")
@@ -559,7 +1009,16 @@ async def delete_run(run_id: str):
     return {"ok": True}
 
 
-@app.delete("/api/history")
+@app.delete(
+    "/api/history",
+    tags=["History & Health"],
+    summary="Delete all stored runs",
+    description="Clear the entire run history index and delete all run directories when no run is currently active.",
+    responses={
+        200: {"model": ClearHistoryResponse, "description": "History cleared."},
+        409: {"model": ErrorResponse, "description": "Cannot clear history while a run is active."},
+    },
+)
 async def clear_history():
     active = [e for e in storage.list_runs() if e.get("status") in _ACTIVE]
     if active:
@@ -568,12 +1027,30 @@ async def clear_history():
     return {"ok": True, "deleted": count}
 
 
-@app.get("/api/history")
-async def list_history(limit: int = 50):
+@app.get(
+    "/api/history",
+    tags=["History & Health"],
+    summary="List recent runs",
+    description="Return recent run index entries sorted newest first.",
+    responses={
+        200: {"model": HistoryResponse, "description": "Recent runs list."},
+    },
+)
+async def list_history(
+    limit: int = Query(50, description="Maximum number of recent runs to return."),
+):
     return {"runs": storage.list_runs(limit=limit)}
 
 
-@app.get("/api/health")
+@app.get(
+    "/api/health",
+    tags=["History & Health"],
+    summary="Check Dify connectivity and portal environment",
+    description="Probe `GET {DIFY_BASE_URL}/info` using `DIFY_API_KEY` and report static asset, runs directory, and LibreOffice status.",
+    responses={
+        200: {"model": HealthResponse, "description": "Health check payload."},
+    },
+)
 async def health_check():
     payload = {
         "status": "unavailable",
@@ -607,8 +1084,28 @@ async def health_check():
     return JSONResponse(content=payload)
 
 
-@app.get("/api/runs/{run_id}/download")
-async def download_artifact(run_id: str, artifact: str = "output.txt"):
+@app.get(
+    "/api/runs/{run_id}/download",
+    response_class=FileResponse,
+    tags=["Evidence & Artifacts"],
+    summary="Download a run artifact file",
+    description="Download a top-level artifact from the run directory (e.g. `output.txt`, `response.json`, `final.json`, `result.json`, `output_meta.json`, `record.json`).",
+    responses={
+        200: {
+            "content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}},
+            "description": "Requested run artifact file.",
+        },
+        404: {"model": ErrorResponse, "description": "Artifact file not found."},
+    },
+)
+async def download_artifact(
+    run_id: str = PathParam(..., description="Run identifier."),
+    artifact: str = Query(
+        "output.txt",
+        description="Artifact filename within the run directory (basename only; path traversal is stripped).",
+        examples=["output.txt", "response.json", "final.json", "result.json"],
+    ),
+):
     safe_name = Path(artifact).name
     p = _run_dir(run_id) / safe_name
     if not p.exists():
