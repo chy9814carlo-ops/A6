@@ -1147,32 +1147,32 @@
         "properties": {
           "result_file": {
             "type": "string",
-            "contentMediaType": "application/octet-stream",
             "title": "Result File",
-            "description": "Saved `final.json` or full Dify `response.json` (`.json`, max 5 MB)."
+            "description": "Saved `final.json` or full Dify `response.json` (`.json`, max 5 MB).",
+            "format": "binary"
           },
           "report_document": {
             "type": "string",
-            "contentMediaType": "application/octet-stream",
             "title": "Report Document",
-            "description": "Current operational report (`.docx`, optional)."
+            "description": "Current operational report (`.docx`, optional).",
+            "format": "binary"
           },
           "report_proposal": {
             "type": "string",
-            "contentMediaType": "application/octet-stream",
             "title": "Report Proposal",
-            "description": "Signed agreement or proposal (`.docx`, optional)."
+            "description": "Signed agreement or proposal (`.docx`, optional).",
+            "format": "binary"
           },
           "supporting_doc": {
             "type": "string",
-            "contentMediaType": "application/octet-stream",
             "title": "Supporting Doc",
-            "description": "Supporting document (`.docx`, optional)."
+            "description": "Supporting document (`.docx`, optional).",
+            "format": "binary"
           },
           "report_history": {
             "items": {
               "type": "string",
-              "contentMediaType": "application/octet-stream"
+              "format": "binary"
             },
             "type": "array",
             "title": "Report History",
@@ -1190,26 +1190,26 @@
         "properties": {
           "report_document": {
             "type": "string",
-            "contentMediaType": "application/octet-stream",
             "title": "Report Document",
-            "description": "Current operational report (`.docx`, required in UI; mapped to `report_final`)."
+            "description": "Current operational report (`.docx`, required in UI; mapped to `report_final`).",
+            "format": "binary"
           },
           "report_proposal": {
             "type": "string",
-            "contentMediaType": "application/octet-stream",
             "title": "Report Proposal",
-            "description": "Signed agreement or proposal (`.docx`, optional; mapped to `proposal`)."
+            "description": "Signed agreement or proposal (`.docx`, optional; mapped to `proposal`).",
+            "format": "binary"
           },
           "supporting_doc": {
             "type": "string",
-            "contentMediaType": "application/octet-stream",
             "title": "Supporting Doc",
-            "description": "Supporting evidence / photo schedules (`.docx`, optional; mapped to `supporting_doc`)."
+            "description": "Supporting evidence / photo schedules (`.docx`, optional; mapped to `supporting_doc`).",
+            "format": "binary"
           },
           "report_history": {
             "items": {
               "type": "string",
-              "contentMediaType": "application/octet-stream"
+              "format": "binary"
             },
             "type": "array",
             "title": "Report History",

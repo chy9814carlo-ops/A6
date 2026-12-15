@@ -69,6 +69,34 @@ app = FastAPI(
 )
 
 
+def _patch_binary_file_schemas(node: Any) -> None:
+    """Convert OpenAPI 3.1 contentMediaType file schemas to format=binary for Swagger UI."""
+    if isinstance(node, dict):
+        if node.get("type") == "string" and node.get("contentMediaType") == "application/octet-stream":
+            node.pop("contentMediaType", None)
+            node["format"] = "binary"
+        for val in node.values():
+            _patch_binary_file_schemas(val)
+    elif isinstance(node, list):
+        for item in node:
+            _patch_binary_file_schemas(item)
+
+
+_orig_openapi = app.openapi
+
+
+def _custom_openapi() -> Dict[str, Any]:
+    if app.openapi_schema:
+        return app.openapi_schema
+    schema = _orig_openapi()
+    _patch_binary_file_schemas(schema)
+    app.openapi_schema = schema
+    return schema
+
+
+app.openapi = _custom_openapi  # type: ignore[method-assign]
+
+
 # ── OpenAPI response models (extra fields preserved) ───────────────
 
 class _OpenModel(BaseModel):
