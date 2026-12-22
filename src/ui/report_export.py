@@ -18,12 +18,17 @@ import pymupdf
 
 from ui import documents
 
-EXPORT_VERSION = 1
+EXPORT_VERSION = 2
 DEFAULT_MAX_IMAGE_BYTES = 15 * 1024 * 1024
 DPI_LADDER = (150, 120, 96)
 
 _REPORT_UNAVAILABLE_REASON = (
     "Current Report document pages are unavailable for this run (no converted PDF "
+    "stored). All audit findings are listed in the register above."
+)
+
+_SUPPORT_UNAVAILABLE_REASON = (
+    "Supporting Document pages are unavailable for this run (no converted PDF "
     "stored). All audit findings are listed in the register above."
 )
 
@@ -177,6 +182,217 @@ def safe_export_filename(report_id: str | None, run_id: str, ext: str) -> str:
     return f"{stem}_audit_report.{ext.lstrip('.').lower()}"
 
 
+def _prepare_role_pdf(
+    run_dir: Path,
+    entries: list[dict[str, Any]],
+    role: str,
+    unavailable_reason: str,
+) -> tuple[bool, str, bool, Optional[Path], int, str, Optional[dict[str, Any]]]:
+    role_entries = [
+        entry
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("role") == role
+    ]
+    if not role_entries:
+        return False, "", False, None, 0, unavailable_reason, None
+
+    def _entry_index(entry: dict[str, Any]) -> int:
+        try:
+            return int(entry.get("index") or 1)
+        except (TypeError, ValueError):
+            return 1
+
+    target_entry = next(
+        (e for e in role_entries if _entry_index(e) == 1),
+        role_entries[0],
+    )
+    filename = str(target_entry.get("filename") or "")
+    doc_index = _entry_index(target_entry)
+
+    try:
+        prep_candidate = documents.prepare_document(run_dir, role, doc_index)
+        if not isinstance(prep_candidate, dict):
+            raise ValueError("prepared document data is invalid")
+        pdf_rel = prep_candidate.get("pdf") or target_entry.get("pdf")
+        if not pdf_rel:
+            fresh_entry = documents.get_document(run_dir, role, doc_index)
+            if isinstance(fresh_entry, dict):
+                pdf_rel = fresh_entry.get("pdf")
+        if not pdf_rel:
+            raise FileNotFoundError(f"converted {role} PDF is not recorded")
+        pdf_path = run_dir / str(pdf_rel)
+        if not pdf_path.exists():
+            raise FileNotFoundError(str(pdf_path))
+        try:
+            with pymupdf.open(str(pdf_path)) as pdf_doc:
+                page_count = int(pdf_doc.page_count or 0)
+        except Exception:
+            try:
+                page_count = int(prep_candidate.get("pages") or 0)
+            except (TypeError, ValueError):
+                page_count = 0
+        return True, filename, True, pdf_path, page_count, "", prep_candidate
+    except Exception:
+        return True, filename, False, None, 0, unavailable_reason, None
+
+
+def _index_prep_findings(prep: Optional[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    by_index: dict[int, dict[str, Any]] = {}
+    if isinstance(prep, dict):
+        raw_prep_findings = prep.get("findings")
+        if isinstance(raw_prep_findings, list):
+            for loc_item in raw_prep_findings:
+                if not isinstance(loc_item, dict):
+                    continue
+                try:
+                    fi = int(loc_item.get("finding_index"))
+                except (TypeError, ValueError):
+                    continue
+                by_index.setdefault(fi, loc_item)
+    return by_index
+
+
+def _collect_role_occurrences(
+    finding: dict[str, Any],
+    loc: Optional[dict[str, Any]],
+    *,
+    doc_role: str,
+    doc_label: str,
+    page_count: int,
+    id_prefix: str,
+) -> list[dict[str, Any]]:
+    occurrences: list[dict[str, Any]] = []
+    if not isinstance(loc, dict):
+        return occurrences
+
+    def _make(
+        source: dict[str, Any],
+        root_loc: dict[str, Any],
+        page: int,
+        rects: list[list[float]],
+    ) -> dict[str, Any]:
+        occ_idx = len(occurrences)
+        return {
+            "occ_id": f"{id_prefix}-p{page}-{occ_idx}",
+            "doc_role": doc_role,
+            "doc_label": doc_label,
+            "rects": rects,
+            "value_rects": _clean_rects(source.get("value_rects")),
+            "page": page,
+            "highlight_mode": str(
+                source.get("highlight_mode") or root_loc.get("highlight_mode") or "line"
+            ),
+            "match_status": str(
+                source.get("match_status") or root_loc.get("match_status") or "exact"
+            ),
+            "section": str(
+                source.get("section") or finding["section"]
+            ).strip() or "—",
+            "matched_text": str(source.get("matched_text") or "").strip(),
+            "badge_id": finding["badge_id"],
+            "check": finding["check"],
+            "severity": finding["severity"],
+            "severity_rank": finding["severity_rank"],
+            "seq": finding["seq"],
+            "finding_index": finding["finding_index"],
+        }
+
+    raw_ev_locs = loc.get("evidence_locations")
+    if isinstance(raw_ev_locs, list) and raw_ev_locs:
+        for ev_loc in raw_ev_locs:
+            if not isinstance(ev_loc, dict):
+                continue
+            page = ev_loc.get("page")
+            if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+                continue
+            if page_count and page > page_count:
+                continue
+            rects = _clean_rects(ev_loc.get("rects"))
+            if not rects:
+                continue
+            occurrences.append(_make(ev_loc, loc, page, rects))
+
+    if not occurrences:
+        page = loc.get("page")
+        if (
+            isinstance(page, int)
+            and not isinstance(page, bool)
+            and page >= 1
+            and (not page_count or page <= page_count)
+        ):
+            rects = _clean_rects(loc.get("rects"))
+            if rects:
+                occurrences.append(_make(loc, loc, page, rects))
+
+    return occurrences
+
+
+def _format_finding_page_ref(finding: dict[str, Any]) -> str:
+    rep_occs = finding.get("report_occurrences") or []
+    sup_occs = finding.get("support_occurrences") or []
+    parts: list[str] = []
+    if rep_occs:
+        parts.append(f"p. {int(rep_occs[0]['page'])}")
+    if sup_occs:
+        parts.append(f"Sup p. {int(sup_occs[0]['page'])}")
+    if parts:
+        return " / ".join(parts)
+    page = finding.get("primary_page")
+    if isinstance(page, int):
+        prefix = "Sup p." if finding.get("primary_doc_role") == "supporting_doc" else "p."
+        return f"{prefix} {page}"
+    return "p. —"
+
+
+def _format_pdf_link_token(finding: dict[str, Any]) -> str:
+    page = int(finding["primary_page"])
+    if finding.get("primary_doc_role") == "supporting_doc":
+        return f"[{finding['badge_id']} → Sup p.{page}]"
+    return f"[{finding['badge_id']} → p.{page}]"
+
+
+def _build_recon_items(model: dict[str, Any]) -> list[str]:
+    findings = model["findings"]
+    counts = model["source_counts"]
+    support_located = int(model.get("support_located_count") or 0)
+    items = [
+        f"Total findings: {len(findings)}",
+        f"Current report located: {counts['report_located']}",
+        f"Current report unlocated: {counts['report_unlocated']}",
+    ]
+    for label, key in (
+        ("Supporting document", "supporting_doc"),
+        ("Proposal (reference)", "proposal"),
+        ("Previous report", "history"),
+        ("Other", "other"),
+    ):
+        val = counts.get(key)
+        if key == "supporting_doc" and val:
+            if support_located:
+                items.append(f"{label}: {val} ({support_located} located)")
+            else:
+                items.append(f"{label}: {val}")
+        elif key == "supporting_doc" and support_located:
+            items.append(f"Supporting doc located: {support_located}")
+        elif val:
+            items.append(f"{label}: {val}")
+    return items
+
+
+def _build_other_empty_note(model: dict[str, Any]) -> str:
+    total = len(model["findings"])
+    if not total:
+        return "No findings recorded for this run."
+    if model.get("support_pdf_available"):
+        return (
+            f"All {total} findings are located on the Current Report or "
+            "Supporting Document pages below."
+        )
+    return (
+        f"All {total} findings are located on the Current Report pages below."
+    )
+
+
 def build_export_model(run_dir: Path, run_info: dict[str, Any]) -> dict[str, Any]:
     run_dir = Path(run_dir)
     run_info = run_info if isinstance(run_info, dict) else {}
@@ -193,81 +409,36 @@ def build_export_model(run_dir: Path, run_info: dict[str, Any]) -> dict[str, Any
         raise ValueError("final.json must contain a findings list")
 
     # ------------------------------------------------------------------
-    # Current report document prep
+    # Current report & supporting document prep
     # ------------------------------------------------------------------
-    report_entry: Optional[dict[str, Any]] = None
     try:
         entries = documents.list_documents(run_dir)
     except Exception:
         entries = []
-    rf_entries = [
-        entry
-        for entry in entries
-        if isinstance(entry, dict) and entry.get("role") == "report_final"
-    ]
-    if rf_entries:
-        def _entry_index(entry: dict[str, Any]) -> int:
-            try:
-                return int(entry.get("index") or 1)
-            except (TypeError, ValueError):
-                return 1
 
-        report_entry = next(
-            (e for e in rf_entries if _entry_index(e) == 1),
-            rf_entries[0],
-        )
+    (
+        _report_present,
+        report_filename,
+        report_pdf_available,
+        report_pdf_path,
+        report_page_count,
+        report_unavailable_reason,
+        prep,
+    ) = _prepare_role_pdf(
+        run_dir, entries, "report_final", _REPORT_UNAVAILABLE_REASON
+    )
 
-    report_filename = str(report_entry.get("filename") or "") if report_entry else ""
-    report_pdf_available = False
-    report_pdf_path: Optional[Path] = None
-    report_page_count = 0
-    report_unavailable_reason = ""
-    prep: Optional[dict[str, Any]] = None
-
-    if report_entry is None:
-        report_unavailable_reason = _REPORT_UNAVAILABLE_REASON
-    else:
-        try:
-            report_index = int(report_entry.get("index") or 1)
-        except (TypeError, ValueError):
-            report_index = 1
-        try:
-            prep_candidate = documents.prepare_document(
-                run_dir, "report_final", report_index
-            )
-            if not isinstance(prep_candidate, dict):
-                raise ValueError("prepared document data is invalid")
-            prep = prep_candidate
-            pdf_rel = prep.get("pdf")
-            if not pdf_rel:
-                pdf_rel = report_entry.get("pdf")
-            if not pdf_rel:
-                fresh_entry = documents.get_document(
-                    run_dir, "report_final", report_index
-                )
-                if isinstance(fresh_entry, dict):
-                    pdf_rel = fresh_entry.get("pdf")
-            if not pdf_rel:
-                raise FileNotFoundError("converted report PDF is not recorded")
-            pdf_path = run_dir / str(pdf_rel)
-            if not pdf_path.exists():
-                raise FileNotFoundError(str(pdf_path))
-            report_pdf_path = pdf_path
-            report_pdf_available = True
-            try:
-                with pymupdf.open(str(pdf_path)) as pdf_doc:
-                    report_page_count = int(pdf_doc.page_count or 0)
-            except Exception:
-                try:
-                    report_page_count = int(prep.get("pages") or 0)
-                except (TypeError, ValueError):
-                    report_page_count = 0
-        except Exception:
-            report_pdf_available = False
-            report_pdf_path = None
-            report_page_count = 0
-            report_unavailable_reason = _REPORT_UNAVAILABLE_REASON
-            prep = None
+    (
+        support_present,
+        support_filename,
+        support_pdf_available,
+        support_pdf_path,
+        support_page_count,
+        support_unavailable_reason,
+        support_prep,
+    ) = _prepare_role_pdf(
+        run_dir, entries, "supporting_doc", _SUPPORT_UNAVAILABLE_REASON
+    )
 
     # ------------------------------------------------------------------
     # Metadata
@@ -362,18 +533,8 @@ def build_export_model(run_dir: Path, run_info: dict[str, Any]) -> dict[str, Any
     ]
     ordered_findings = sorted(raw_findings, key=_sort_tuple)
 
-    prep_by_index: dict[int, dict[str, Any]] = {}
-    if isinstance(prep, dict):
-        raw_prep_findings = prep.get("findings")
-        if isinstance(raw_prep_findings, list):
-            for loc_item in raw_prep_findings:
-                if not isinstance(loc_item, dict):
-                    continue
-                try:
-                    fi = int(loc_item.get("finding_index"))
-                except (TypeError, ValueError):
-                    continue
-                prep_by_index.setdefault(fi, loc_item)
+    prep_by_index = _index_prep_findings(prep)
+    support_prep_by_index = _index_prep_findings(support_prep)
 
     source_counts = {key: 0 for key in _SOURCE_COUNT_KEYS}
     canonical_findings: list[dict[str, Any]] = []
@@ -440,75 +601,52 @@ def build_export_model(run_dir: Path, run_info: dict[str, Any]) -> dict[str, Any
             "source_label": source_label,
         }
 
-        def _make_occurrence(
-            source: dict[str, Any],
-            root_loc: dict[str, Any],
-            page: int,
-            rects: list[list[float]],
-        ) -> dict[str, Any]:
-            occ_idx = len(occurrences)
-            return {
-                "occ_id": f"f{seq:02d}-p{page}-{occ_idx}",
-                "rects": rects,
-                "value_rects": _clean_rects(source.get("value_rects")),
-                "page": page,
-                "highlight_mode": str(root_loc.get("highlight_mode") or "line"),
-                "match_status": str(root_loc.get("match_status") or "exact"),
-                "section": str(
-                    source.get("section") or finding["section"]
-                ).strip() or "—",
-                "matched_text": str(source.get("matched_text") or "").strip(),
-                "badge_id": finding["badge_id"],
-                "check": finding["check"],
-                "severity": finding["severity"],
-                "severity_rank": finding["severity_rank"],
-                "seq": finding["seq"],
-                "finding_index": finding["finding_index"],
-            }
-
-        occurrences: list[dict[str, Any]] = []
-        loc = prep_by_index.get(original_idx)
-        if isinstance(loc, dict):
-            raw_ev_locs = loc.get("evidence_locations")
-            if isinstance(raw_ev_locs, list) and raw_ev_locs:
-                for ev_loc in raw_ev_locs:
-                    if not isinstance(ev_loc, dict):
-                        continue
-                    page = ev_loc.get("page")
-                    if (
-                        not isinstance(page, int)
-                        or isinstance(page, bool)
-                        or page < 1
-                    ):
-                        continue
-                    if report_page_count and page > report_page_count:
-                        continue
-                    rects = _clean_rects(ev_loc.get("rects"))
-                    if not rects:
-                        continue
-                    occurrences.append(
-                        _make_occurrence(ev_loc, loc, page, rects)
-                    )
-            if not occurrences:
-                page = loc.get("page")
-                if (
-                    isinstance(page, int)
-                    and not isinstance(page, bool)
-                    and page >= 1
-                    and (not report_page_count or page <= report_page_count)
-                ):
-                    rects = _clean_rects(loc.get("rects"))
-                    if rects:
-                        occurrences.append(
-                            _make_occurrence(loc, loc, page, rects)
-                        )
-
-        is_located_on_report = bool(report_pdf_available and occurrences)
-        finding["occurrences"] = occurrences if is_located_on_report else []
-        finding["primary_page"] = (
-            occurrences[0]["page"] if is_located_on_report else None
+        raw_report_occs = (
+            _collect_role_occurrences(
+                finding,
+                prep_by_index.get(original_idx),
+                doc_role="report_final",
+                doc_label=_SOURCE_LABELS["report_final"],
+                page_count=report_page_count,
+                id_prefix=f"f{seq:02d}",
+            )
+            if report_pdf_available
+            else []
         )
+        raw_support_occs = (
+            _collect_role_occurrences(
+                finding,
+                support_prep_by_index.get(original_idx),
+                doc_role="supporting_doc",
+                doc_label=_SOURCE_LABELS["supporting_doc"],
+                page_count=support_page_count,
+                id_prefix=f"f{seq:02d}-sup",
+            )
+            if support_pdf_available
+            else []
+        )
+
+        is_located_on_report = bool(report_pdf_available and raw_report_occs)
+        is_located_on_support = bool(support_pdf_available and raw_support_occs)
+        is_located = is_located_on_report or is_located_on_support
+
+        finding["report_occurrences"] = raw_report_occs if is_located_on_report else []
+        finding["support_occurrences"] = raw_support_occs if is_located_on_support else []
+        finding["occurrences"] = (
+            finding["report_occurrences"] + finding["support_occurrences"]
+        )
+        if is_located_on_report:
+            finding["primary_doc_role"] = "report_final"
+            finding["primary_page"] = finding["report_occurrences"][0]["page"]
+        elif is_located_on_support:
+            finding["primary_doc_role"] = "supporting_doc"
+            finding["primary_page"] = finding["support_occurrences"][0]["page"]
+        else:
+            finding["primary_doc_role"] = primary_role
+            finding["primary_page"] = None
         finding["is_located_on_report"] = is_located_on_report
+        finding["is_located_on_support"] = is_located_on_support
+        finding["is_located"] = is_located
 
         if is_located_on_report:
             bucket = "report_located"
@@ -528,20 +666,25 @@ def build_export_model(run_dir: Path, run_info: dict[str, Any]) -> dict[str, Any
     warning_count = sum(
         1 for f in canonical_findings if f["severity"] == "warning"
     )
+    support_located_count = sum(
+        1 for f in canonical_findings if f["is_located_on_support"]
+    )
     located_findings = [
-        f for f in canonical_findings if f["is_located_on_report"]
+        f for f in canonical_findings if f["is_located"]
     ]
     other_or_unlocated_findings = [
-        f for f in canonical_findings if not f["is_located_on_report"]
+        f for f in canonical_findings if not f["is_located"]
     ]
 
     # ------------------------------------------------------------------
-    # Overlap clustering & pointer z-index per page
+    # Overlap clustering & pointer z-index per (doc_role, page)
     # ------------------------------------------------------------------
-    page_occurrences: dict[int, list[dict[str, Any]]] = {}
+    page_occurrences: dict[tuple[str, int], list[dict[str, Any]]] = {}
     for finding in located_findings:
         for occ in finding["occurrences"]:
-            page_occurrences.setdefault(occ["page"], []).append(occ)
+            page_occurrences.setdefault(
+                (occ["doc_role"], occ["page"]), []
+            ).append(occ)
 
     finding_by_badge = {f["badge_id"]: f for f in canonical_findings}
     sort_key_by_badge = {
@@ -606,6 +749,13 @@ def build_export_model(run_dir: Path, run_info: dict[str, Any]) -> dict[str, Any
         "report_pdf_path": report_pdf_path,
         "report_page_count": report_page_count,
         "report_unavailable_reason": report_unavailable_reason,
+        "support_present": support_present,
+        "support_filename": support_filename,
+        "support_pdf_available": support_pdf_available,
+        "support_pdf_path": support_pdf_path,
+        "support_page_count": support_page_count,
+        "support_unavailable_reason": support_unavailable_reason,
+        "support_located_count": support_located_count,
         "iso_markdown": iso_markdown,
         "summary_lines": summary_lines,
         "kpis": kpis,
@@ -717,8 +867,7 @@ def _render_findings_table(
                 f'{finding["source_label"]} · {finding["section"]}'
             )
         else:
-            page = finding.get("primary_page")
-            page_text = f"p. {page}" if isinstance(page, int) else "p. —"
+            page_text = _format_finding_page_ref(finding)
             occurrences = finding.get("occurrences") or []
             occ_section = (
                 occurrences[0].get("section") if occurrences else finding["section"]
@@ -748,12 +897,131 @@ def _render_findings_table(
     )
 
 
-def _render_html_page_image(page: dict[str, Any]) -> str:
+def _render_html_page_image(page: dict[str, Any], alt_prefix: str = "Current report") -> str:
     return (
         f'<img class="report-page-img" src="data:{_esc(page["mime"])};base64,'
-        f'{_esc(page["data_b64"])}" alt="Current report page {int(page["page_num"])}" '
+        f'{_esc(page["data_b64"])}" alt="{_esc(alt_prefix)} page {int(page["page_num"])}" '
         f'width="{int(page["width_px"])}" height="{int(page["height_px"])}"/>'
     )
+
+
+def _render_doc_pages_html(
+    pages_meta: list[dict[str, Any]],
+    page_occ_map: dict[int, list[tuple[dict[str, Any], dict[str, Any]]]],
+    *,
+    id_prefix: str,
+    heading_prefix: str,
+    alt_prefix: str,
+) -> list[str]:
+    parts: list[str] = []
+    total_pages = len(pages_meta)
+    for page in pages_meta:
+        page_num = int(page["page_num"])
+        page_occs = page_occ_map.get(page_num, [])
+        seen_badges: set[str] = set()
+        badges_html: list[str] = []
+        for _finding, occ in page_occs:
+            badge = occ["badge_id"]
+            if badge in seen_badges:
+                continue
+            seen_badges.add(badge)
+            badges_html.append(
+                f'<span class="page-badge-pill sev-{_esc(occ["severity"])}">'
+                f'{_esc(badge)} {_esc(occ["check"])}</span>'
+            )
+        hits_html: list[str] = []
+        values_html: list[str] = []
+        for _finding, occ in page_occs:
+            sev = occ["severity"]
+            occ_id = occ["occ_id"]
+            badge = occ["badge_id"]
+            check = occ["check"]
+            overlap_str = ",".join(occ.get("overlap_badge_ids") or [badge])
+            mode = _mode_token(occ.get("highlight_mode"))
+            doc_label = occ.get("doc_label") or alt_prefix
+            rects = occ.get("rects") or []
+            for ri, rect in enumerate(rects):
+                x0, y0, x1, y1 = rect
+                id_attr = f' id="occ-{_esc(occ_id)}"' if ri == 0 else ""
+                style = (
+                    f"left:{x0 * 100:.4f}%;top:{y0 * 100:.4f}%;"
+                    f"width:{max(0.2, (x1 - x0) * 100):.4f}%;"
+                    f"height:{max(0.2, (y1 - y0) * 100):.4f}%;"
+                    f"z-index:{int(occ.get('z_index', 20))};"
+                )
+                aria_label = (
+                    f"{badge} {check} — {sev} — {doc_label} page {page_num} — "
+                    f"{occ.get('section') or '—'}"
+                )
+                inner = (
+                    f'<span class="hl-badge{" badge-inside" if y0 < 0.025 else ""}" aria-hidden="true">'
+                    f"{_esc(badge)} {_esc(check)}</span>"
+                    if ri == 0
+                    else ""
+                )
+                hits_html.append(
+                    f'<button type="button" '
+                    f'class="hl-hit sev-{_esc(sev)} mode-{_esc(mode)}"{id_attr} '
+                    f'data-badge="{_esc(badge)}" data-occ="{_esc(occ_id)}" '
+                    f'data-overlaps="{_esc(overlap_str)}" style="{style}" '
+                    f'aria-label="{_esc(aria_label)}" aria-haspopup="dialog" '
+                    f'aria-expanded="false">{inner}</button>'
+                )
+            for vrect in occ.get("value_rects") or []:
+                vx0, vy0, vx1, vy1 = vrect
+                vstyle = (
+                    f"left:{vx0 * 100:.4f}%;top:{vy0 * 100:.4f}%;"
+                    f"width:{max(0.2, (vx1 - vx0) * 100):.4f}%;"
+                    f"height:{max(0.2, (vy1 - vy0) * 100):.4f}%;"
+                )
+                values_html.append(
+                    f'<span class="hl-value sev-{_esc(sev)}" '
+                    f'style="{vstyle}" aria-hidden="true"></span>'
+                )
+        parts.append(
+            f'<article class="report-page-card" id="{_esc(id_prefix)}{page_num}">'
+            '<div class="report-page-head">'
+            f'<span class="page-no">{_esc(heading_prefix)} {page_num} / {total_pages}</span>'
+            f'<div class="page-badges">{"".join(badges_html)}</div>'
+            "</div>"
+            f'<div class="report-page-stage" style="aspect-ratio: '
+            f'{float(page["width_pt"]):.4f} / {float(page["height_pt"]):.4f};">'
+            f"{_render_html_page_image(page, alt_prefix)}"
+            '<div class="report-overlay-layer">'
+            f'{"".join(hits_html)}{"".join(values_html)}'
+            "</div>"
+            "</div>"
+            "</article>"
+        )
+    return parts
+
+
+def _render_pdf_pages_for_dpi(pdf_path: Path, dpi: int) -> tuple[list[dict[str, Any]], int]:
+    rendered: list[dict[str, Any]] = []
+    running_total = 0
+    with pymupdf.open(str(pdf_path)) as pdf_doc:
+        for page_num, page in enumerate(pdf_doc, 1):
+            pix = page.get_pixmap(dpi=dpi, alpha=False)
+            if bool(page.get_images(full=True)):
+                image_bytes = pix.tobytes("jpeg", jpg_quality=86)
+                mime = "image/jpeg"
+            else:
+                image_bytes = pix.tobytes("png")
+                mime = "image/png"
+            rendered.append(
+                {
+                    "page_num": page_num,
+                    "width_pt": float(page.rect.width),
+                    "height_pt": float(page.rect.height),
+                    "width_px": int(pix.width),
+                    "height_px": int(pix.height),
+                    "mime": mime,
+                    "data_b64": base64.b64encode(image_bytes).decode("ascii"),
+                    "raw_bytes_len": len(image_bytes),
+                }
+            )
+            running_total += len(image_bytes)
+    return rendered, running_total
 
 
 # ---------------------------------------------------------------------------
@@ -768,44 +1036,37 @@ def render_html_report(
 ) -> bytes:
     model = build_export_model(run_dir, run_info)
 
+    has_report_pdf = bool(model["report_pdf_available"] and model.get("report_pdf_path"))
+    has_support_pdf = bool(model["support_pdf_available"] and model.get("support_pdf_path"))
+
     pages_meta: list[dict[str, Any]] = []
+    support_pages_meta: list[dict[str, Any]] = []
     chosen_dpi = DPI_LADDER[0]
     total_bytes = 0
-    if model["report_pdf_available"] and model.get("report_pdf_path"):
-        pdf_path = Path(model["report_pdf_path"])
-        with pymupdf.open(str(pdf_path)) as pdf_doc:
-            for dpi in DPI_LADDER:
-                rendered: list[dict[str, Any]] = []
-                running_total = 0
-                for page_num, page in enumerate(pdf_doc, 1):
-                    pix = page.get_pixmap(dpi=dpi, alpha=False)
-                    if bool(page.get_images(full=True)):
-                        image_bytes = pix.tobytes("jpeg", jpg_quality=86)
-                        mime = "image/jpeg"
-                    else:
-                        image_bytes = pix.tobytes("png")
-                        mime = "image/png"
-                    rendered.append(
-                        {
-                            "page_num": page_num,
-                            "width_pt": float(page.rect.width),
-                            "height_pt": float(page.rect.height),
-                            "width_px": int(pix.width),
-                            "height_px": int(pix.height),
-                            "mime": mime,
-                            "data_b64": base64.b64encode(image_bytes).decode("ascii"),
-                            "raw_bytes_len": len(image_bytes),
-                        }
-                    )
-                    running_total += len(image_bytes)
-                chosen_dpi = dpi
-                pages_meta = rendered
-                total_bytes = running_total
-                if total_bytes <= max_image_bytes or dpi == DPI_LADDER[-1]:
-                    break
+    if has_report_pdf or has_support_pdf:
+        for dpi in DPI_LADDER:
+            rep_rendered: list[dict[str, Any]] = []
+            sup_rendered: list[dict[str, Any]] = []
+            running_total = 0
+            if has_report_pdf:
+                rep_rendered, rep_bytes = _render_pdf_pages_for_dpi(
+                    Path(model["report_pdf_path"]), dpi
+                )
+                running_total += rep_bytes
+            if has_support_pdf:
+                sup_rendered, sup_bytes = _render_pdf_pages_for_dpi(
+                    Path(model["support_pdf_path"]), dpi
+                )
+                running_total += sup_bytes
+            chosen_dpi = dpi
+            pages_meta = rep_rendered
+            support_pages_meta = sup_rendered
+            total_bytes = running_total
+            if total_bytes <= max_image_bytes or dpi == DPI_LADDER[-1]:
+                break
 
     dpi_notice = ""
-    if model["report_pdf_available"] and (
+    if (has_report_pdf or has_support_pdf) and (
         chosen_dpi < 150 or total_bytes > max_image_bytes
     ):
         if chosen_dpi < 150:
@@ -824,24 +1085,10 @@ def render_html_report(
     findings = model["findings"]
     located = model["located_findings"]
     other = model["other_or_unlocated_findings"]
-    counts = model["source_counts"]
 
-    source_count_items = [
-        f"Total findings: {len(findings)}",
-        f"Current report located: {counts['report_located']}",
-        f"Current report unlocated: {counts['report_unlocated']}",
-    ]
-    for label, key in (
-        ("Supporting document", "supporting_doc"),
-        ("Proposal (reference)", "proposal"),
-        ("Previous report", "history"),
-        ("Other", "other"),
-    ):
-        if counts.get(key):
-            source_count_items.append(f"{label}: {counts[key]}")
     reconciliation_html = "".join(
         f'<span class="recon-item">{_esc(item)}</span>'
-        for item in source_count_items
+        for item in _build_recon_items(model)
     )
 
     kpi_table = ""
@@ -891,15 +1138,27 @@ def render_html_report(
     else:
         not_verified_html = '<p class="muted">None.</p>'
 
-    jump_chips = "".join(
-        f'<a href="#occ-{_esc(f["occurrences"][0]["occ_id"])}" '
-        f'class="jump-chip sev-{_esc(f["severity"])}" '
-        f'data-jump-badge="{_esc(f["badge_id"])}" '
-        f'data-jump-occ="{_esc(f["occurrences"][0]["occ_id"])}">'
-        f'{_esc(f["badge_id"])} {_esc(f["check"])} · p. {int(f["primary_page"])}</a>'
-        for f in located
-        if f.get("occurrences")
-    )
+    jump_chip_parts: list[str] = []
+    for f in located:
+        if f.get("report_occurrences"):
+            first_rep = f["report_occurrences"][0]
+            jump_chip_parts.append(
+                f'<a href="#occ-{_esc(first_rep["occ_id"])}" '
+                f'class="jump-chip sev-{_esc(f["severity"])}" '
+                f'data-jump-badge="{_esc(f["badge_id"])}" '
+                f'data-jump-occ="{_esc(first_rep["occ_id"])}">'
+                f'{_esc(f["badge_id"])} {_esc(f["check"])} · p. {int(first_rep["page"])}</a>'
+            )
+        if f.get("support_occurrences"):
+            first_sup = f["support_occurrences"][0]
+            jump_chip_parts.append(
+                f'<a href="#occ-{_esc(first_sup["occ_id"])}" '
+                f'class="jump-chip sev-{_esc(f["severity"])}" '
+                f'data-jump-badge="{_esc(f["badge_id"])}" '
+                f'data-jump-occ="{_esc(first_sup["occ_id"])}">'
+                f'{_esc(f["badge_id"])} {_esc(f["check"])} · Sup p. {int(first_sup["page"])}</a>'
+            )
+    jump_chips = "".join(jump_chip_parts)
     jump_strip_html = (
         f'<nav class="jump-strip" aria-label="Quick jump to findings">{jump_chips}</nav>'
         if jump_chips
@@ -917,112 +1176,66 @@ def render_html_report(
     if other:
         other_section_html = _render_findings_table(other, source_column=True)
     else:
-        if not findings:
-            note = "No findings recorded for this run."
-        else:
-            note = (
-                f"All {len(findings)} findings are located on the Current Report "
-                "pages below."
-            )
-        other_section_html = f'<p class="all-located-note">{_esc(note)}</p>'
+        other_section_html = f'<p class="all-located-note">{_esc(_build_other_empty_note(model))}</p>'
 
-    page_occ_map: dict[int, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    report_occ_map: dict[int, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    support_occ_map: dict[int, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
     for finding in located:
-        for occ in finding.get("occurrences") or []:
-            page_occ_map.setdefault(occ["page"], []).append((finding, occ))
+        for occ in finding.get("report_occurrences") or []:
+            report_occ_map.setdefault(occ["page"], []).append((finding, occ))
+        for occ in finding.get("support_occurrences") or []:
+            support_occ_map.setdefault(occ["page"], []).append((finding, occ))
 
-    pages_html_parts: list[str] = []
-    if model["report_pdf_available"] and pages_meta:
-        total_pages = len(pages_meta)
-        for page in pages_meta:
-            page_num = int(page["page_num"])
-            page_occs = page_occ_map.get(page_num, [])
-            seen_badges: set[str] = set()
-            badges_html: list[str] = []
-            for finding, occ in page_occs:
-                badge = occ["badge_id"]
-                if badge in seen_badges:
-                    continue
-                seen_badges.add(badge)
-                badges_html.append(
-                    f'<span class="page-badge-pill sev-{_esc(occ["severity"])}">'
-                    f'{_esc(badge)} {_esc(occ["check"])}</span>'
-                )
-            hits_html: list[str] = []
-            values_html: list[str] = []
-            for finding, occ in page_occs:
-                sev = occ["severity"]
-                occ_id = occ["occ_id"]
-                badge = occ["badge_id"]
-                check = occ["check"]
-                overlap_str = ",".join(occ.get("overlap_badge_ids") or [badge])
-                mode = _mode_token(occ.get("highlight_mode"))
-                rects = occ.get("rects") or []
-                for ri, rect in enumerate(rects):
-                    x0, y0, x1, y1 = rect
-                    id_attr = f' id="occ-{_esc(occ_id)}"' if ri == 0 else ""
-                    style = (
-                        f"left:{x0 * 100:.4f}%;top:{y0 * 100:.4f}%;"
-                        f"width:{max(0.2, (x1 - x0) * 100):.4f}%;"
-                        f"height:{max(0.2, (y1 - y0) * 100):.4f}%;"
-                        f"z-index:{int(occ.get('z_index', 20))};"
-                    )
-                    aria_label = (
-                        f"{badge} {check} — {sev} — page {page_num} — "
-                        f"{occ.get('section') or '—'}"
-                    )
-                    inner = (
-                        f'<span class="hl-badge{" badge-inside" if y0 < 0.025 else ""}" aria-hidden="true">'
-                        f"{_esc(badge)} {_esc(check)}</span>"
-                        if ri == 0
-                        else ""
-                    )
-                    hits_html.append(
-                        f'<button type="button" '
-                        f'class="hl-hit sev-{_esc(sev)} mode-{_esc(mode)}"{id_attr} '
-                        f'data-badge="{_esc(badge)}" data-occ="{_esc(occ_id)}" '
-                        f'data-overlaps="{_esc(overlap_str)}" style="{style}" '
-                        f'aria-label="{_esc(aria_label)}" aria-haspopup="dialog" '
-                        f'aria-expanded="false">{inner}</button>'
-                    )
-                for vrect in occ.get("value_rects") or []:
-                    vx0, vy0, vx1, vy1 = vrect
-                    vstyle = (
-                        f"left:{vx0 * 100:.4f}%;top:{vy0 * 100:.4f}%;"
-                        f"width:{max(0.2, (vx1 - vx0) * 100):.4f}%;"
-                        f"height:{max(0.2, (vy1 - vy0) * 100):.4f}%;"
-                    )
-                    values_html.append(
-                        f'<span class="hl-value sev-{_esc(sev)}" '
-                        f'style="{vstyle}" aria-hidden="true"></span>'
-                    )
-            pages_html_parts.append(
-                f'<article class="report-page-card" id="page-{page_num}">'
-                '<div class="report-page-head">'
-                f'<span class="page-no">Page {page_num} / {total_pages}</span>'
-                f'<div class="page-badges">{"".join(badges_html)}</div>'
-                "</div>"
-                f'<div class="report-page-stage" style="aspect-ratio: '
-                f'{float(page["width_pt"]):.4f} / {float(page["height_pt"]):.4f};">'
-                f"{_render_html_page_image(page)}"
-                '<div class="report-overlay-layer">'
-                f'{"".join(hits_html)}{"".join(values_html)}'
-                "</div>"
-                "</div>"
-                "</article>"
-            )
+    pages_html_parts = (
+        _render_doc_pages_html(
+            pages_meta,
+            report_occ_map,
+            id_prefix="page-",
+            heading_prefix="Page",
+            alt_prefix="Current report",
+        )
+        if has_report_pdf and pages_meta
+        else []
+    )
 
     pages_section_parts: list[str] = []
     if dpi_notice:
         pages_section_parts.append(
             f'<div class="dpi-notice" role="status">{_esc(dpi_notice)}</div>'
         )
-    if not model["report_pdf_available"] or not pages_meta:
+    if not has_report_pdf or not pages_meta:
         reason = model.get("report_unavailable_reason") or _REPORT_UNAVAILABLE_REASON
         pages_section_parts.append(
             f'<div class="unavailable-notice">{_esc(reason)}</div>'
         )
     pages_section_parts.extend(pages_html_parts)
+
+    support_section_html = ""
+    if model.get("support_present"):
+        support_section_parts: list[str] = []
+        if not has_support_pdf or not support_pages_meta:
+            sup_reason = (
+                model.get("support_unavailable_reason") or _SUPPORT_UNAVAILABLE_REASON
+            )
+            support_section_parts.append(
+                f'<div class="unavailable-notice">{_esc(sup_reason)}</div>'
+            )
+        else:
+            support_section_parts.extend(
+                _render_doc_pages_html(
+                    support_pages_meta,
+                    support_occ_map,
+                    id_prefix="page-sup-",
+                    heading_prefix="Supporting Doc · Page",
+                    alt_prefix="Supporting document",
+                )
+            )
+        support_section_html = (
+            '\n  <section class="section-card" id="support-pages">'
+            "\n    <h2>3. Supporting Document — Highlighted Pages</h2>"
+            f'\n    {"".join(support_section_parts)}'
+            "\n  </section>"
+        )
 
     findings_map: dict[str, dict[str, Any]] = {}
     for finding in findings:
@@ -1042,10 +1255,13 @@ def render_html_report(
             "primary_role": finding["primary_role"],
             "source_bucket": finding["source_bucket"],
             "is_located_on_report": finding["is_located_on_report"],
+            "is_located_on_support": finding["is_located_on_support"],
             "primary_page": finding["primary_page"],
             "occurrences": [
                 {
                     "occ_id": occ["occ_id"],
+                    "doc_role": occ["doc_role"],
+                    "doc_label": occ["doc_label"],
                     "page": occ["page"],
                     "section": occ["section"],
                     "badge_id": occ["badge_id"],
@@ -1070,8 +1286,10 @@ def render_html_report(
         ("Request UUID", model["request_uuid"] or "—"),
         ("Attempt", str(model["attempt"])),
         ("Current Report", model["report_filename"] or "—"),
-        ("Verdict", model["verdict_status"] or "—"),
     ]
+    if model.get("support_present"):
+        masthead_meta.append(("Supporting Document", model["support_filename"] or "—"))
+    masthead_meta.append(("Verdict", model["verdict_status"] or "—"))
     masthead_meta_html = "".join(
         f'<div class="meta-item"><span class="meta-label">{_esc(label)}</span>'
         f'<span class="meta-value">{_esc(value)}</span></div>'
@@ -1381,7 +1599,7 @@ body {{
   <section class="section-card" id="report-pages">
     <h2>2. Current Report — Highlighted Pages</h2>
     {"".join(pages_section_parts)}
-  </section>
+  </section>{support_section_html}
 </main>
 
 <div id="finding-dialog" class="finding-dialog hidden" role="dialog" aria-modal="false" aria-labelledby="dialog-title" tabindex="-1">
@@ -1546,9 +1764,12 @@ _HTML_REPORT_SCRIPT = r"""(function () {
       dialogPin.textContent = isPinned ? 'Pinned' : '';
     }
     if (dialogLocation) {
-      dialogLocation.textContent = occ
-        ? 'Section: ' + (occ.section || finding.section || '—') + ' — Page ' + occ.page
-        : 'Section: ' + (finding.section || '—');
+      if (occ) {
+        var docPrefix = occ.doc_label ? occ.doc_label + ' · ' : '';
+        dialogLocation.textContent = docPrefix + 'Section: ' + (occ.section || finding.section || '—') + ' — Page ' + occ.page;
+      } else {
+        dialogLocation.textContent = 'Section: ' + (finding.section || '—');
+      }
     }
     if (dialogFailed) { dialogFailed.textContent = finding.failed_reason || '—'; }
     if (dialogExpected) { dialogExpected.textContent = finding.expected || '—'; }
@@ -1858,30 +2079,21 @@ def _build_cover_pdf_html(model: dict[str, Any]) -> str:
         ("Request UUID", model["request_uuid"] or "—"),
         ("Attempt", str(model["attempt"])),
         ("Current Report", model["report_filename"] or "—"),
+    ]
+    if model.get("support_present"):
+        meta_rows.append(("Supporting Document", model["support_filename"] or "—"))
+    meta_rows.extend([
         ("Verdict", model["verdict_status"] or "—"),
         (
             "Verdict chips",
             f'Error {model["error_count"]} · Warning {model["warning_count"]} · Total {len(findings)}',
         ),
-    ]
+    ])
     meta_html = "".join(
         f"<tr><td><b>{_esc(label)}</b></td><td>{_esc(value)}</td></tr>"
         for label, value in meta_rows
     )
-    recon_parts = [
-        f"Total findings: {len(findings)}",
-        f"Current report located: {counts['report_located']}",
-        f"Current report unlocated: {counts['report_unlocated']}",
-    ]
-    for label, key in (
-        ("Supporting document", "supporting_doc"),
-        ("Proposal (reference)", "proposal"),
-        ("Previous report", "history"),
-        ("Other", "other"),
-    ):
-        if counts.get(key):
-            recon_parts.append(f"{label}: {counts[key]}")
-    recon_text = " | ".join(recon_parts)
+    recon_text = " | ".join(_build_recon_items(model))
 
     iso_html = _render_iso_summary_html(model)
 
@@ -1929,7 +2141,7 @@ def _build_cover_pdf_html(model: dict[str, Any]) -> str:
     if located:
         schedule_rows = "".join(
             "<tr>"
-            f"<td>[{_esc(finding['badge_id'])} → p.{int(finding['primary_page'])}]</td>"
+            f"<td>{_esc(_format_pdf_link_token(finding))}</td>"
             f"<td>{_esc(finding['check'])}</td>"
             f"<td>{_esc(finding['severity'].upper())}</td>"
             f"<td>{_esc(finding['section'])}</td>"
@@ -1969,17 +2181,22 @@ def _build_cover_pdf_html(model: dict[str, Any]) -> str:
             "<th>Expected</th><th>Found</th><th>Action</th></tr></thead>"
             f"<tbody>{other_rows}</tbody></table>"
         )
-    elif not findings:
-        other_html = "<p>No findings recorded for this run.</p>"
     else:
-        other_html = (
-            f"<p>All {len(findings)} findings are located on the Current Report pages below.</p>"
-        )
+        other_html = f"<p>{_esc(_build_other_empty_note(model))}</p>"
 
-    notice_html = ""
+    notice_parts: list[str] = []
     if not model["report_pdf_available"]:
         reason = model.get("report_unavailable_reason") or _REPORT_UNAVAILABLE_REASON
-        notice_html = f'<p class="notice">{_esc(reason)}</p>'
+        notice_parts.append(f'<p class="notice">{_esc(reason)}</p>')
+    if model.get("support_present") and not model.get("support_pdf_available"):
+        sup_reason = model.get("support_unavailable_reason") or _SUPPORT_UNAVAILABLE_REASON
+        notice_parts.append(f'<p class="notice">{_esc(sup_reason)}</p>')
+    notice_html = "".join(notice_parts)
+    schedule_heading = (
+        "2. Findings Reference Schedule (Current Report &amp; Supporting Document)"
+        if model.get("support_present")
+        else "2. Findings Reference Schedule (Located on Current Report)"
+    )
 
     return f"""<!DOCTYPE html>
 <html>
@@ -2021,7 +2238,7 @@ th {{ background-color: #e9edf2; font-size: 7.2pt; }}
 {ms_html}
 <h4>Not verified</h4>
 {nv_html}
-<h2>2. Findings Reference Schedule (Located on Current Report)</h2>
+<h2>{schedule_heading}</h2>
 {schedule_html}
 <h2>3. Other & Unlocated Findings</h2>
 {other_html}
@@ -2207,6 +2424,8 @@ def _render_cover_pages_vector_fallback(model: dict[str, Any]) -> pymupdf.Docume
     write_line(f"Request UUID: {model['request_uuid'] or '—'}", 8.5)
     write_line(f"Attempt: {model['attempt']}", 8.5)
     write_line(f"Current Report: {model['report_filename'] or '—'}", 8.5)
+    if model.get("support_present"):
+        write_line(f"Supporting Document: {model['support_filename'] or '—'}", 8.5)
     write_line(f"Verdict: {model['verdict_status'] or '—'}", 8.5)
     write_line(
         f"Error: {model['error_count']} · Warning: {model['warning_count']} · "
@@ -2214,28 +2433,20 @@ def _render_cover_pages_vector_fallback(model: dict[str, Any]) -> pymupdf.Docume
         8.5,
     )
     draw_rule()
-    counts = model["source_counts"]
-    recon_parts = [
-        f"Total findings: {len(model['findings'])}",
-        f"Current report located: {counts['report_located']}",
-        f"Current report unlocated: {counts['report_unlocated']}",
-    ]
-    for label, key in (
-        ("Supporting document", "supporting_doc"),
-        ("Proposal (reference)", "proposal"),
-        ("Previous report", "history"),
-        ("Other", "other"),
-    ):
-        if counts.get(key):
-            recon_parts.append(f"{label}: {counts[key]}")
-    write_block("Source reconciliation: " + " | ".join(recon_parts), 8.3, gap_before=4.0)
+    write_block("Source reconciliation: " + " | ".join(_build_recon_items(model)), 8.3, gap_before=4.0)
 
-    notice_html_text = ""
     if not model["report_pdf_available"]:
-        notice_html_text = (
-            model.get("report_unavailable_reason") or _REPORT_UNAVAILABLE_REASON
+        write_block(
+            model.get("report_unavailable_reason") or _REPORT_UNAVAILABLE_REASON,
+            8.5,
+            gap_before=5.0,
         )
-        write_block(notice_html_text, 8.5, gap_before=5.0)
+    if model.get("support_present") and not model.get("support_pdf_available"):
+        write_block(
+            model.get("support_unavailable_reason") or _SUPPORT_UNAVAILABLE_REASON,
+            8.5,
+            gap_before=5.0,
+        )
 
     write_heading("1. Assessment Summary")
     iso_text = str(model.get("iso_markdown") or "")
@@ -2291,11 +2502,15 @@ def _render_cover_pages_vector_fallback(model: dict[str, Any]) -> pymupdf.Docume
     else:
         write_block("None.", 8.1, x=margin_l + 8.0)
 
-    write_heading("2. Findings Reference Schedule (Located on Current Report)")
+    fallback_schedule_heading = (
+        "2. Findings Reference Schedule (Current Report & Supporting Document)"
+        if model.get("support_present")
+        else "2. Findings Reference Schedule (Located on Current Report)"
+    )
+    write_heading(fallback_schedule_heading)
     if model["located_findings"]:
         for finding in model["located_findings"]:
-            page = finding.get("primary_page")
-            token = f"[{finding['badge_id']} → p.{page}]"
+            token = _format_pdf_link_token(finding)
             write_line(token, 9.2, gap_before=3.0)
             write_block(
                 f"Rule: {finding['check']} | Severity: {finding['severity'].upper()} | "
@@ -2331,14 +2546,8 @@ def _render_cover_pages_vector_fallback(model: dict[str, Any]) -> pymupdf.Docume
             write_block(f"Expected: {finding['expected']}", 8.0, x=margin_l + 8.0)
             write_block(f"Found: {finding['found']}", 8.0, x=margin_l + 8.0)
             write_block(f"Action: {finding['action']}", 8.0, x=margin_l + 8.0)
-    elif not model["findings"]:
-        write_block("No findings recorded for this run.", 8.2)
     else:
-        write_block(
-            f"All {len(model['findings'])} findings are located on the "
-            "Current Report pages below.",
-            8.2,
-        )
+        write_block(_build_other_empty_note(model), 8.2)
 
     flush_page()
     return doc
@@ -2393,179 +2602,221 @@ def render_pdf_report(
 
     try:
         cover_count = out_doc.page_count
+        report_start_idx: Optional[int] = None
+        report_pages_inserted = 0
+        support_start_idx: Optional[int] = None
+        support_pages_inserted = 0
 
         if model["report_pdf_available"] and model.get("report_pdf_path"):
+            report_start_idx = out_doc.page_count
             rep_doc = pymupdf.open(str(model["report_pdf_path"]))
             try:
+                report_pages_inserted = rep_doc.page_count
                 out_doc.insert_pdf(rep_doc)
             finally:
                 rep_doc.close()
 
-            # Internal LINK_GOTO links on cover pages
-            for finding in model["located_findings"]:
-                primary_page = finding.get("primary_page")
-                if (
-                    not isinstance(primary_page, int)
-                    or isinstance(primary_page, bool)
-                    or primary_page < 1
-                ):
-                    continue
-                target_idx = cover_count + primary_page - 1
-                if target_idx < 0 or target_idx >= out_doc.page_count:
-                    continue
-                occurrences = finding.get("occurrences") or []
-                if not occurrences or not occurrences[0].get("rects"):
-                    continue
-                first_rect = occurrences[0]["rects"][0]
-                target_page_h = float(out_doc[target_idx].rect.height)
-                target_y = max(24.0, float(first_rect[1]) * target_page_h - 24.0)
-                token = f"[{finding['badge_id']} → p.{primary_page}]"
-                hits: list[tuple[int, pymupdf.Rect]] = []
+        if model["support_pdf_available"] and model.get("support_pdf_path"):
+            support_start_idx = out_doc.page_count
+            sup_doc = pymupdf.open(str(model["support_pdf_path"]))
+            try:
+                support_pages_inserted = sup_doc.page_count
+                out_doc.insert_pdf(sup_doc)
+            finally:
+                sup_doc.close()
+
+        toc: list[list[Any]] = [[1, "Assessment Summary", 1]]
+        if report_start_idx is not None and report_pages_inserted > 0:
+            toc.append([1, "Current Report", report_start_idx + 1])
+        if support_start_idx is not None and support_pages_inserted > 0:
+            toc.append([1, "Supporting Document", support_start_idx + 1])
+        try:
+            out_doc.set_toc(toc)
+        except Exception:
+            pass
+
+        def _base_idx_for_role(doc_role: str) -> Optional[int]:
+            if doc_role == "report_final":
+                return report_start_idx
+            if doc_role == "supporting_doc":
+                return support_start_idx
+            return None
+
+        # Internal LINK_GOTO links on cover pages
+        for finding in model["located_findings"]:
+            primary_page = finding.get("primary_page")
+            primary_doc_role = finding.get("primary_doc_role") or "report_final"
+            base_idx = _base_idx_for_role(primary_doc_role)
+            if (
+                base_idx is None
+                or not isinstance(primary_page, int)
+                or isinstance(primary_page, bool)
+                or primary_page < 1
+            ):
+                continue
+            target_idx = base_idx + primary_page - 1
+            if target_idx < 0 or target_idx >= out_doc.page_count:
+                continue
+            role_occs = (
+                finding.get("report_occurrences")
+                if primary_doc_role == "report_final"
+                else finding.get("support_occurrences")
+            ) or []
+            if not role_occs or not role_occs[0].get("rects"):
+                continue
+            first_rect = role_occs[0]["rects"][0]
+            target_page_h = float(out_doc[target_idx].rect.height)
+            target_y = max(24.0, float(first_rect[1]) * target_page_h - 24.0)
+            token = _format_pdf_link_token(finding)
+            hits: list[tuple[int, pymupdf.Rect]] = []
+            for cover_idx in range(cover_count):
+                cover_page = out_doc[cover_idx]
+                for hit in cover_page.search_for(token):
+                    hits.append((cover_idx, hit))
+            if not hits:
+                badge = finding["badge_id"]
                 for cover_idx in range(cover_count):
                     cover_page = out_doc[cover_idx]
-                    for hit in cover_page.search_for(token):
+                    for hit in cover_page.search_for(badge):
                         hits.append((cover_idx, hit))
-                if not hits:
-                    badge = finding["badge_id"]
-                    for cover_idx in range(cover_count):
-                        cover_page = out_doc[cover_idx]
-                        for hit in cover_page.search_for(badge):
-                            hits.append((cover_idx, hit))
-                for cover_idx, hit in hits:
-                    try:
-                        cover_page = out_doc[cover_idx]
-                        cover_page.insert_link(
-                            {
-                                "kind": pymupdf.LINK_GOTO,
-                                "from": hit,
-                                "page": target_idx,
-                                "to": pymupdf.Point(36.0, target_y),
-                            }
-                        )
-                    except Exception:
-                        pass
-
-            helv = pymupdf.Font("helv")
-            for finding in model["located_findings"]:
-                stroke_rgb = _PDF_SEVERITY_COLORS.get(
-                    finding["severity"], _PDF_SEVERITY_COLORS["info"]
-                )
-                for occ in finding.get("occurrences") or []:
-                    page_num = occ.get("page")
-                    if (
-                        not isinstance(page_num, int)
-                        or isinstance(page_num, bool)
-                        or page_num < 1
-                    ):
-                        continue
-                    target_index = cover_count + page_num - 1
-                    if target_index < 0 or target_index >= out_doc.page_count:
-                        continue
-                    target_page = out_doc[cover_count + page_num - 1]
-                    page_rect = target_page.rect
-                    pw = float(page_rect.width)
-                    ph = float(page_rect.height)
-
-                    pdf_rects: list[pymupdf.Rect] = []
-                    for rect in occ.get("rects") or []:
-                        clamped = _clamp_pdf_rect(rect, page_rect, pw, ph)
-                        if clamped is not None:
-                            pdf_rects.append(clamped)
-                    if not pdf_rects:
-                        continue
-
-                    for r in pdf_rects:
-                        target_page.draw_rect(
-                            r, color=stroke_rgb, width=1.1, overlay=True
-                        )
-
-                    for value_rect in occ.get("value_rects") or []:
-                        vr = _clamp_pdf_rect(value_rect, page_rect, pw, ph)
-                        if vr is not None:
-                            target_page.draw_rect(
-                                vr, color=stroke_rgb, width=2.0, overlay=True
-                            )
-
-                    # Compact callout badge near first rect (clamped inside page)
-                    first = pdf_rects[0]
-                    badge_text = f"{occ['badge_id']} {finding['check']}"
-                    font_size = 7.5
-                    text_w = helv.text_length(badge_text, fontsize=font_size) + 6.0
-                    badge_h = 11.5
-                    bx0 = first.x0
-                    if bx0 + text_w > pw - 2.0:
-                        bx0 = pw - text_w - 2.0
-                    if bx0 < 2.0:
-                        bx0 = 2.0
-                    by0 = first.y0 - badge_h
-                    if by0 < 2.0:
-                        by0 = first.y0 + 1.0
-                    if by0 + badge_h > ph - 2.0:
-                        by0 = max(2.0, ph - badge_h - 2.0)
-                    badge_rect = pymupdf.Rect(
-                        bx0,
-                        by0,
-                        min(pw - 2.0, bx0 + text_w),
-                        by0 + badge_h,
+            for cover_idx, hit in hits:
+                try:
+                    cover_page = out_doc[cover_idx]
+                    cover_page.insert_link(
+                        {
+                            "kind": pymupdf.LINK_GOTO,
+                            "from": hit,
+                            "page": target_idx,
+                            "to": pymupdf.Point(36.0, target_y),
+                        }
                     )
+                except Exception:
+                    pass
+
+        helv = pymupdf.Font("helv")
+        for finding in model["located_findings"]:
+            stroke_rgb = _PDF_SEVERITY_COLORS.get(
+                finding["severity"], _PDF_SEVERITY_COLORS["info"]
+            )
+            for occ in finding.get("occurrences") or []:
+                base_idx = _base_idx_for_role(occ.get("doc_role") or "report_final")
+                page_num = occ.get("page")
+                if (
+                    base_idx is None
+                    or not isinstance(page_num, int)
+                    or isinstance(page_num, bool)
+                    or page_num < 1
+                ):
+                    continue
+                target_index = base_idx + page_num - 1
+                if target_index < 0 or target_index >= out_doc.page_count:
+                    continue
+                target_page = out_doc[target_index]
+                page_rect = target_page.rect
+                pw = float(page_rect.width)
+                ph = float(page_rect.height)
+
+                pdf_rects: list[pymupdf.Rect] = []
+                for rect in occ.get("rects") or []:
+                    clamped = _clamp_pdf_rect(rect, page_rect, pw, ph)
+                    if clamped is not None:
+                        pdf_rects.append(clamped)
+                if not pdf_rects:
+                    continue
+
+                for r in pdf_rects:
                     target_page.draw_rect(
-                        badge_rect,
-                        color=stroke_rgb,
-                        fill=stroke_rgb,
-                        width=0.4,
+                        r, color=stroke_rgb, width=1.1, overlay=True
+                    )
+
+                for value_rect in occ.get("value_rects") or []:
+                    vr = _clamp_pdf_rect(value_rect, page_rect, pw, ph)
+                    if vr is not None:
+                        target_page.draw_rect(
+                            vr, color=stroke_rgb, width=2.0, overlay=True
+                        )
+
+                # Compact callout badge near first rect (clamped inside page)
+                first = pdf_rects[0]
+                badge_text = f"{occ['badge_id']} {finding['check']}"
+                font_size = 7.5
+                text_w = helv.text_length(badge_text, fontsize=font_size) + 6.0
+                badge_h = 11.5
+                bx0 = first.x0
+                if bx0 + text_w > pw - 2.0:
+                    bx0 = pw - text_w - 2.0
+                if bx0 < 2.0:
+                    bx0 = 2.0
+                by0 = first.y0 - badge_h
+                if by0 < 2.0:
+                    by0 = first.y0 + 1.0
+                if by0 + badge_h > ph - 2.0:
+                    by0 = max(2.0, ph - badge_h - 2.0)
+                badge_rect = pymupdf.Rect(
+                    bx0,
+                    by0,
+                    min(pw - 2.0, bx0 + text_w),
+                    by0 + badge_h,
+                )
+                target_page.draw_rect(
+                    badge_rect,
+                    color=stroke_rgb,
+                    fill=stroke_rgb,
+                    width=0.4,
+                    overlay=True,
+                )
+                try:
+                    target_page.insert_text(
+                        (badge_rect.x0 + 3.0, badge_rect.y1 - 3.0),
+                        badge_text,
+                        fontname="helv",
+                        fontsize=font_size,
+                        color=(1.0, 1.0, 1.0),
                         overlay=True,
                     )
-                    try:
-                        target_page.insert_text(
-                            (badge_rect.x0 + 3.0, badge_rect.y1 - 3.0),
-                            badge_text,
-                            fontname="helv",
-                            fontsize=font_size,
-                            color=(1.0, 1.0, 1.0),
-                            overlay=True,
-                        )
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
 
-                    # Multi-quad native /Highlight annotation keeps text selectable
-                    annot = target_page.add_highlight_annot(
-                        [r.quad for r in pdf_rects]
-                    )
-                    if annot is None:
-                        continue
-                    annot.set_colors(stroke=stroke_rgb)
-                    annot.set_info(
-                        title=(
-                            f"{occ['badge_id']} {finding['check']} · "
-                            f"{finding['severity'].upper()}"
-                        ),
-                        subject=f"{occ['section']} (p. {page_num})",
-                        content=(
-                            f"Failed reason: {finding['failed_reason']}\n\n"
-                            f"Expected: {finding['expected']}\n"
-                            f"Found: {finding['found']}\n"
-                            f"Action: {finding['action']}"
-                        ),
-                    )
-                    r0 = pdf_rects[0]
-                    popup_w, popup_h = 210.0, 110.0
-                    px0 = r0.x1 + 8.0
-                    if px0 + popup_w > pw - 4.0:
-                        px0 = r0.x0 - 8.0 - popup_w
-                    if px0 < 4.0:
-                        px0 = 4.0
-                    if px0 + popup_w > pw - 4.0:
-                        px0 = max(4.0, pw - 4.0 - popup_w)
-                    py0 = r0.y0
-                    if py0 + popup_h > ph - 4.0:
-                        py0 = ph - 4.0 - popup_h
-                    if py0 < 4.0:
-                        py0 = 4.0
-                    popup_rect = pymupdf.Rect(
-                        px0, py0, px0 + popup_w, py0 + popup_h
-                    )
-                    annot.set_popup(popup_rect)
-                    annot.update(opacity=0.20)
+                # Multi-quad native /Highlight annotation keeps text selectable
+                annot = target_page.add_highlight_annot(
+                    [r.quad for r in pdf_rects]
+                )
+                if annot is None:
+                    continue
+                annot.set_colors(stroke=stroke_rgb)
+                doc_label = occ.get("doc_label") or _SOURCE_LABELS["report_final"]
+                annot.set_info(
+                    title=(
+                        f"{occ['badge_id']} {finding['check']} · "
+                        f"{finding['severity'].upper()}"
+                    ),
+                    subject=f"{doc_label} · {occ['section']} (p. {page_num})",
+                    content=(
+                        f"Failed reason: {finding['failed_reason']}\n\n"
+                        f"Expected: {finding['expected']}\n"
+                        f"Found: {finding['found']}\n"
+                        f"Action: {finding['action']}"
+                    ),
+                )
+                r0 = pdf_rects[0]
+                popup_w, popup_h = 210.0, 110.0
+                px0 = r0.x1 + 8.0
+                if px0 + popup_w > pw - 4.0:
+                    px0 = r0.x0 - 8.0 - popup_w
+                if px0 < 4.0:
+                    px0 = 4.0
+                if px0 + popup_w > pw - 4.0:
+                    px0 = max(4.0, pw - 4.0 - popup_w)
+                py0 = r0.y0
+                if py0 + popup_h > ph - 4.0:
+                    py0 = ph - 4.0 - popup_h
+                if py0 < 4.0:
+                    py0 = 4.0
+                popup_rect = pymupdf.Rect(
+                    px0, py0, px0 + popup_w, py0 + popup_h
+                )
+                annot.set_popup(popup_rect)
+                annot.update(opacity=0.20)
 
         return out_doc.tobytes(garbage=3, deflate=True)
     finally:
@@ -2595,6 +2846,7 @@ def get_or_build_export(
         run_dir / "final.json",
         run_dir / "documents.json",
         run_dir / "documents" / "report_final" / "document.pdf",
+        run_dir / "documents" / "supporting_doc" / "document.pdf",
     )
     max_mtime = 0.0
     for source in source_paths:

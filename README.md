@@ -48,7 +48,9 @@ per-evidence PDF highlighting.
   `Page not located` rather than being dropped; older runs without stored
   originals still render their JSON/text output.
 - **Report export**: Download a standalone offline HTML report or a vector
-  annotated PDF audit report for any completed run via `GET /api/runs/{run_id}/export`.
+  annotated PDF audit report (including Assessment Summary, Current Report,
+  and appended Supporting Document pages when present) for any completed run
+  via `GET /api/runs/{run_id}/export`.
 - **OpenAPI 3.1 documentation**: Interactive Swagger UI at `/docs`, ReDoc at
   `/redoc`, live schema at `/openapi.json`, and a checked-in snapshot at
   `openapi.json`.
@@ -207,7 +209,7 @@ served live at `GET /openapi.json`. A dummy submit request reference (covering
 | `GET` | `/api/runs/{run_id}/images/{source}/{image_index}` | Serve an extracted evidence image |
 | `GET` | `/api/runs/{run_id}/record` | Provenance record (`record.json`) with original file sizes and SHA-256 hashes |
 | `GET` | `/api/runs/{run_id}/download` | Download a run artifact (`?artifact=output.txt`, `response.json`, `final.json`, `result.json`, etc.) |
-| `GET` | `/api/runs/{run_id}/export` | Export standalone offline HTML or vector annotated PDF audit report (`?format=html\|pdf`) |
+| `GET` | `/api/runs/{run_id}/export` | Export standalone offline HTML or vector annotated PDF audit report with appended supporting doc when present (`?format=html\|pdf`) |
 | `GET` | `/api/history` | List recent runs (`?limit=50`) |
 | `DELETE` | `/api/history` | Delete all stored runs (rejected with `409` if any run is active) |
 | `GET` | `/api/health` | Dify `/v1/info` connectivity, static assets, runs dir, and LibreOffice status |

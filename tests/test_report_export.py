@@ -1061,6 +1061,375 @@ class ReportExportTests(unittest.TestCase):
             or "aria-selected" in popover_text
         )
 
+    def test_supporting_doc_appended_in_html_and_pdf_with_highlights_and_links(
+        self,
+    ) -> None:
+        def _write_role_pdf(
+            run_dir: Path, role: str, page_texts: list[str]
+        ) -> Path:
+            doc_dir = run_dir / "documents" / role
+            doc_dir.mkdir(parents=True, exist_ok=True)
+            pdf_path = doc_dir / "document.pdf"
+            font = pymupdf.Font("cjk")
+            doc = pymupdf.open()
+            try:
+                for text in page_texts:
+                    page = doc.new_page()
+                    writer = pymupdf.TextWriter(page.rect)
+                    writer.append((72, 100), text, font=font, fontsize=12)
+                    writer.write_text(page)
+                doc.save(str(pdf_path))
+            finally:
+                doc.close()
+            return pdf_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            rep_pdf = _write_role_pdf(run_dir, "report_final", [CJK_REPORT_PAGE_1])
+            sup_pdf = _write_role_pdf(
+                run_dir,
+                "supporting_doc",
+                [
+                    "Supporting Evidence Cover: Receipt #101",
+                    "Attendance Schedule: N=44 (出席紀錄)",
+                ],
+            )
+            prop_pdf = _write_role_pdf(
+                run_dir,
+                "proposal",
+                ["CONFIDENTIAL PROPOSAL SECRET TOKEN XYZ"],
+            )
+            documents.save_manifest(
+                run_dir,
+                {
+                    "documents": {
+                        "report_final": {
+                            "role": "report_final",
+                            "index": 1,
+                            "filename": "report.docx",
+                            "original": "documents/report_final/original.docx",
+                            "pdf": str(rep_pdf.relative_to(run_dir)).replace(
+                                "\\", "/"
+                            ),
+                            "pages": 1,
+                            "status": "ready",
+                        },
+                        "supporting_doc": {
+                            "role": "supporting_doc",
+                            "index": 2,
+                            "filename": "supporting_evidence.pdf",
+                            "original": "documents/supporting_doc/document.pdf",
+                            "pdf": str(sup_pdf.relative_to(run_dir)).replace(
+                                "\\", "/"
+                            ),
+                            "pages": 2,
+                            "status": "ready",
+                        },
+                        "proposal": {
+                            "role": "proposal",
+                            "index": 3,
+                            "filename": "proposal.pdf",
+                            "original": "documents/proposal/document.pdf",
+                            "pdf": str(prop_pdf.relative_to(run_dir)).replace(
+                                "\\", "/"
+                            ),
+                            "pages": 1,
+                            "status": "ready",
+                        },
+                    }
+                },
+            )
+            _write_final(
+                run_dir,
+                {
+                    "report_id": "SUP-2026-0001",
+                    "overall": {"status": "fail"},
+                    "data": {
+                        "iso_output": {"value": f"**Summary**\n- {CJK_SUMMARY}"}
+                    },
+                    "findings": [
+                        {
+                            "check": "A5",
+                            "severity": "error",
+                            "section": "Part A",
+                            "quote": "Reporting Period: 01/01/2026 to 31/12/2026",
+                            "message": "Period mismatch across report and support.",
+                            "expected": "Six months",
+                            "found": "Twelve months",
+                            "action": "Align reporting period",
+                            "evidence": [
+                                {
+                                    "file": "report_final",
+                                    "section": "Part A",
+                                    "quote": "Reporting Period: 01/01/2026 to 31/12/2026",
+                                },
+                                {
+                                    "file": "supporting_doc",
+                                    "section": "Supporting",
+                                    "quote": "Supporting Evidence Cover: Receipt #101",
+                                },
+                            ],
+                        },
+                        {
+                            "check": "F15",
+                            "severity": "warning",
+                            "section": "Supporting",
+                            "quote": "Attendance Schedule: N=44",
+                            "message": "Attendance total differs from report.",
+                            "expected": "N=47",
+                            "found": "N=44",
+                            "action": "Reconcile attendance schedule",
+                            "evidence": [
+                                {
+                                    "file": "supporting_doc",
+                                    "section": "Supporting",
+                                    "quote": "Attendance Schedule: N=44",
+                                }
+                            ],
+                        },
+                        {
+                            "check": "C6",
+                            "severity": "warning",
+                            "section": "Proposal",
+                            "quote": "CONFIDENTIAL PROPOSAL SECRET TOKEN XYZ",
+                            "message": "Proposal reference note.",
+                            "expected": "Consistent target",
+                            "found": "Different target",
+                            "action": "Review proposal reference",
+                            "evidence": [
+                                {
+                                    "file": "proposal",
+                                    "section": "Proposal",
+                                    "quote": "CONFIDENTIAL PROPOSAL SECRET TOKEN XYZ",
+                                }
+                            ],
+                        },
+                    ],
+                },
+            )
+
+            model = report_export.build_export_model(run_dir, _run_info("sup-1"))
+            self.assertTrue(model["support_present"])
+            self.assertTrue(model["support_pdf_available"])
+            self.assertEqual(model["support_filename"], "supporting_evidence.pdf")
+            self.assertEqual(model["support_page_count"], 2)
+            self.assertEqual(model["support_located_count"], 2)
+            self.assertEqual(
+                set(model["source_counts"].keys()),
+                {
+                    "report_located",
+                    "report_unlocated",
+                    "supporting_doc",
+                    "proposal",
+                    "history",
+                    "other",
+                },
+            )
+
+            by_check = {f["check"]: f for f in model["findings"]}
+            self.assertTrue(by_check["A5"]["is_located_on_report"])
+            self.assertTrue(by_check["A5"]["is_located_on_support"])
+            self.assertEqual(by_check["A5"]["primary_doc_role"], "report_final")
+            self.assertFalse(by_check["F15"]["is_located_on_report"])
+            self.assertTrue(by_check["F15"]["is_located_on_support"])
+            self.assertEqual(by_check["F15"]["primary_doc_role"], "supporting_doc")
+            self.assertEqual(by_check["F15"]["primary_page"], 2)
+
+            # Overlap z-index grouping must keep report p.1 and support p.1 separate
+            rep_occ_p1 = by_check["A5"]["report_occurrences"][0]
+            sup_occ_p1 = by_check["A5"]["support_occurrences"][0]
+            self.assertEqual(rep_occ_p1["page"], 1)
+            self.assertEqual(sup_occ_p1["page"], 1)
+            self.assertNotEqual(rep_occ_p1["doc_role"], sup_occ_p1["doc_role"])
+            self.assertEqual(rep_occ_p1["z_index"], 20)
+            self.assertEqual(sup_occ_p1["z_index"], 20)
+            self.assertEqual(rep_occ_p1["overlap_badge_ids"], [by_check["A5"]["badge_id"]])
+            self.assertEqual(sup_occ_p1["overlap_badge_ids"], [by_check["A5"]["badge_id"]])
+
+            # Proposal remains in Other & Unlocated (confidential pages never rendered)
+            other_checks = {
+                f["check"] for f in model["other_or_unlocated_findings"]
+            }
+            self.assertEqual(other_checks, {"C6"})
+
+            # HTML checks
+            html_bytes = report_export.render_html_report(
+                run_dir, _run_info("sup-1")
+            )
+            html_text = html_bytes.decode("utf-8")
+            for marker in (
+                'id="support-pages"',
+                "3. Supporting Document — Highlighted Pages",
+                'id="page-sup-1"',
+                'id="page-sup-2"',
+                "supporting_evidence.pdf",
+                "Sup p. 1",
+                "Sup p. 2",
+                "Supporting Doc · Page 1",
+                "Supporting Doc · Page 2",
+            ):
+                self.assertIn(marker, html_text)
+            self.assertNotIn("alt=\"Proposal", html_text)
+            self.assertNotIn("<script src=", html_text.lower())
+            self.assertNotIn("<link ", html_text.lower())
+
+            # PDF checks (primary Story renderer + vector fallback parity)
+            for force_fallback in (False, True):
+                pdf_bytes = report_export.render_pdf_report(
+                    run_dir,
+                    _run_info("sup-1"),
+                    _force_vector_fallback=force_fallback,
+                )
+                doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+                try:
+                    toc = doc.get_toc()
+                    toc_titles = [entry[1] for entry in toc]
+                    self.assertIn("Assessment Summary", toc_titles)
+                    self.assertIn("Current Report", toc_titles)
+                    self.assertIn("Supporting Document", toc_titles)
+                    toc_pages = {entry[1]: entry[2] for entry in toc}
+                    rep_start_idx = toc_pages["Current Report"] - 1
+                    sup_start_idx = toc_pages["Supporting Document"] - 1
+                    self.assertEqual(sup_start_idx, rep_start_idx + 1)
+                    self.assertEqual(doc.page_count, sup_start_idx + 2)
+
+                    # Cover LINK_GOTO links target both Current Report and Supporting Document
+                    goto_pages: set[int] = set()
+                    for cover_idx in range(rep_start_idx):
+                        cover_page = doc[cover_idx]
+                        for link in cover_page.get_links():
+                            if link.get("kind") == pymupdf.LINK_GOTO:
+                                goto_pages.add(int(link["page"]))
+                    self.assertIn(rep_start_idx, goto_pages)
+                    self.assertIn(sup_start_idx + 1, goto_pages)
+
+                    # Report page 1: selectable text + Highlight annot
+                    rep_page = doc[rep_start_idx]
+                    self.assertIn(
+                        "Reporting Period: 01/01/2026 to 31/12/2026",
+                        rep_page.get_text(),
+                    )
+                    rep_annots = list(rep_page.annots() or [])
+                    self.assertTrue(
+                        any(a.type == (8, "Highlight") for a in rep_annots)
+                    )
+
+                    # Supporting pages: selectable text (including CJK) + Highlight annots
+                    sup_p1 = doc[sup_start_idx]
+                    self.assertIn("Receipt #101", sup_p1.get_text())
+                    sup_p1_annots = [
+                        a
+                        for a in (sup_p1.annots() or [])
+                        if a.type == (8, "Highlight")
+                    ]
+                    self.assertTrue(sup_p1_annots)
+                    self.assertIn(
+                        "Supporting document", sup_p1_annots[0].info.get("subject", "")
+                    )
+
+                    sup_p2 = doc[sup_start_idx + 1]
+                    sup_p2_text = sup_p2.get_text()
+                    self.assertIn("Attendance Schedule: N=44", sup_p2_text)
+                    self.assertIn("出席紀錄", sup_p2_text)
+                    sup_p2_annots = [
+                        a
+                        for a in (sup_p2.annots() or [])
+                        if a.type == (8, "Highlight")
+                    ]
+                    self.assertTrue(sup_p2_annots)
+                    info2 = sup_p2_annots[0].info
+                    self.assertIn(
+                        "Supporting document", info2.get("subject", "")
+                    )
+                    content2 = info2.get("content", "")
+                    for label in (
+                        "Failed reason:",
+                        "Expected:",
+                        "Found:",
+                        "Action:",
+                    ):
+                        self.assertIn(label, content2)
+
+                    # Proposal text must NOT be appended as a page
+                    full_text = "".join(doc[i].get_text() for i in range(rep_start_idx, doc.page_count))
+                    self.assertNotIn("CONFIDENTIAL PROPOSAL SECRET TOKEN XYZ", full_text)
+                finally:
+                    doc.close()
+
+    def test_supporting_doc_shared_dpi_budget_triggers_stepdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            rep_pdf = _write_pdf(run_dir, ["Light Current Report Page 1"])
+            # Build a noisy photo-heavy supporting_doc PDF
+            sup_dir = run_dir / "documents" / "supporting_doc"
+            sup_dir.mkdir(parents=True, exist_ok=True)
+            sup_pdf = sup_dir / "document.pdf"
+            width, height = 240, 320
+            samples = bytearray(width * height * 3)
+            offset = 0
+            for y in range(height):
+                for x in range(width):
+                    samples[offset] = (x * 7 + y * 3) % 256
+                    samples[offset + 1] = (x * 2 + y * 9 + (x * y) % 211) % 256
+                    samples[offset + 2] = (x * 5 + y * 11) % 256
+                    offset += 3
+            pix = pymupdf.Pixmap(pymupdf.csRGB, width, height, bytes(samples), False)
+            png_bytes = pix.tobytes("png")
+            sdoc = pymupdf.open()
+            try:
+                for _ in range(2):
+                    sp = sdoc.new_page(width=595, height=842)
+                    sp.insert_image(sp.rect, stream=png_bytes)
+                sdoc.save(str(sup_pdf))
+            finally:
+                sdoc.close()
+
+            documents.save_manifest(
+                run_dir,
+                {
+                    "documents": {
+                        "report_final": {
+                            "role": "report_final",
+                            "index": 1,
+                            "filename": "report.docx",
+                            "original": "documents/report_final/original.docx",
+                            "pdf": str(rep_pdf.relative_to(run_dir)).replace(
+                                "\\", "/"
+                            ),
+                            "pages": 1,
+                            "status": "ready",
+                        },
+                        "supporting_doc": {
+                            "role": "supporting_doc",
+                            "index": 2,
+                            "filename": "photos.pdf",
+                            "original": "documents/supporting_doc/document.pdf",
+                            "pdf": str(sup_pdf.relative_to(run_dir)).replace(
+                                "\\", "/"
+                            ),
+                            "pages": 2,
+                            "status": "ready",
+                        },
+                    }
+                },
+            )
+            _write_final(
+                run_dir,
+                {
+                    "report_id": "DPI-SUP-1",
+                    "overall": {"status": "pass"},
+                    "findings": [],
+                },
+            )
+
+            html_bytes = report_export.render_html_report(
+                run_dir, _run_info("dpi-sup-1"), max_image_bytes=40_000
+            )
+            html_text = html_bytes.decode("utf-8")
+            self.assertIn('class="dpi-notice"', html_text)
+            self.assertIn("stepped down from 150 DPI", html_text)
+            self.assertIn('id="support-pages"', html_text)
+
 
 if __name__ == "__main__":
     unittest.main()

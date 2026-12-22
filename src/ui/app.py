@@ -1148,7 +1148,9 @@ async def download_artifact(
     tags=["Evidence & Artifacts"],
     summary="Export standalone HTML or annotated PDF audit report",
     description=(
-        "Build (or reuse the cached) Phase 1 audit report export for a completed run. "
+        "Build (or reuse the cached) audit report export for a completed run, including "
+        "the Assessment Summary, Current Report pages, and appended Supporting Document "
+        "pages (when present) with highlighted findings. "
         "`format=html` returns a self-contained offline HTML report; `format=pdf` returns a "
         "vector annotated PDF report. Returns `409` while the run is active, when no "
         "`final.json` is available, or when the export cannot be generated."
