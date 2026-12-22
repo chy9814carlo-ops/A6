@@ -184,8 +184,14 @@
         <h2 id="result-title" class="case-title"></h2>
       </div>
       <div id="overall-badges" class="case-verdict"></div>
-      <button id="new-analysis" class="text-action" type="button">New analysis</button>
+      <div class="case-actions">
+        <button id="export-html-btn" class="btn-outline" type="button">Export HTML</button>
+        <button id="export-pdf-btn" class="btn-ink btn-compact" type="button">Export PDF</button>
+        <button id="new-analysis" class="text-action" type="button">New analysis</button>
+      </div>
     </div>
+
+    <p id="export-error" class="export-error hidden" role="alert"></p>
 
     <details id="summary-band" class="cover-sheet">
       <summary>
@@ -289,6 +295,27 @@
     <ul id="drawer-runs-list" class="ledger"></ul>
     <button id="drawer-clear-runs" class="text-action danger-text" type="button">Clear all</button>
   </aside>
+</div>
+
+<div id="live-finding-dialog" class="finding-popover hidden" role="dialog" aria-modal="false" aria-labelledby="live-dialog-title" tabindex="-1">
+  <div class="popover-head">
+    <div class="popover-title-wrap">
+      <span class="popover-badge" data-role="badge"></span>
+      <h3 id="live-dialog-title" class="popover-title" data-role="title"></h3>
+      <span class="popover-sev" data-role="severity"></span>
+      <span class="popover-pin" data-role="pin" hidden></span>
+    </div>
+    <button type="button" class="popover-close" data-role="close" aria-label="Close finding details">×</button>
+  </div>
+  <div class="popover-tabs" role="tablist" aria-label="Overlapping findings" data-role="tabs" hidden></div>
+  <div class="popover-body">
+    <div class="popover-location" data-role="location"></div>
+    <div class="popover-field"><h4>Failed reason</h4><p data-role="failed-reason"></p></div>
+    <div class="popover-field"><h4>Expected</h4><p data-role="expected"></p></div>
+    <div class="popover-field"><h4>Found</h4><p data-role="found"></p></div>
+    <div class="popover-field"><h4>Action</h4><p data-role="action"></p></div>
+    <blockquote class="popover-quote" data-role="quote" hidden></blockquote>
+  </div>
 </div>
 
 <script type="module" src="/static/app.js"></script>

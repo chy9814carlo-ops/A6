@@ -1139,6 +1139,103 @@
           }
         }
       }
+    },
+    "/api/runs/{run_id}/export": {
+      "get": {
+        "tags": [
+          "Evidence & Artifacts"
+        ],
+        "summary": "Export standalone HTML or annotated PDF audit report",
+        "description": "Build (or reuse the cached) Phase 1 audit report export for a completed run. `format=html` returns a self-contained offline HTML report; `format=pdf` returns a vector annotated PDF report. Returns `409` while the run is active, when no `final.json` is available, or when the export cannot be generated.",
+        "operationId": "export_run_api_runs__run_id__export_get",
+        "parameters": [
+          {
+            "name": "run_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "Run identifier.",
+              "title": "Run Id"
+            },
+            "description": "Run identifier."
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "description": "Report export format: `html` or `pdf`.",
+              "examples": [
+                "html",
+                "pdf"
+              ],
+              "default": "pdf",
+              "title": "Format"
+            },
+            "description": "Report export format: `html` or `pdf`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Standalone offline HTML report or vector annotated PDF report.",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unsupported `format` query value (must be `html` or `pdf`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Run not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Run is still active, no `final.json` is available, or export generation failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

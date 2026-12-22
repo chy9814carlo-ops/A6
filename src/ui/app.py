@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.staticfiles import StaticFiles
 
 from ui import documents
+from ui import report_export
 from ui.config import (
     BASE_URL, API_KEY, DIFY_USER, TIMEOUT_SEC,
     MAX_FILE_SIZE_MB, UI_HOST, UI_PORT, RUNS_DIR, SOFFICE_PATH,
@@ -275,9 +276,9 @@ app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
 
 def _asset_version() -> str:
-    """mtime-based cache buster for style.css / app.js."""
+    """mtime-based cache buster for style.css / app.js / finding_popover.js."""
     stamps = []
-    for name in ("style.css", "app.js"):
+    for name in ("style.css", "app.js", "finding_popover.js"):
         path = static_dir / name
         if path.exists():
             stamps.append(int(path.stat().st_mtime))
@@ -1139,6 +1140,56 @@ async def download_artifact(
     if not p.exists():
         raise HTTPException(404, f"Artifact '{safe_name}' not found.")
     return FileResponse(str(p), filename=safe_name)
+
+
+@app.get(
+    "/api/runs/{run_id}/export",
+    response_class=FileResponse,
+    tags=["Evidence & Artifacts"],
+    summary="Export standalone HTML or annotated PDF audit report",
+    description=(
+        "Build (or reuse the cached) Phase 1 audit report export for a completed run. "
+        "`format=html` returns a self-contained offline HTML report; `format=pdf` returns a "
+        "vector annotated PDF report. Returns `409` while the run is active, when no "
+        "`final.json` is available, or when the export cannot be generated."
+    ),
+    responses={
+        200: {
+            "content": {
+                "text/html": {"schema": {"type": "string"}},
+                "application/pdf": {"schema": {"type": "string", "format": "binary"}},
+            },
+            "description": "Standalone offline HTML report or vector annotated PDF report.",
+        },
+        400: {"model": ErrorResponse, "description": "Unsupported `format` query value (must be `html` or `pdf`)."},
+        404: {"model": ErrorResponse, "description": "Run not found."},
+        409: {"model": ErrorResponse, "description": "Run is still active, no `final.json` is available, or export generation failed."},
+    },
+)
+async def export_run(
+    run_id: str = PathParam(..., description="Run identifier."),
+    format: str = Query("pdf", description="Report export format: `html` or `pdf`.", examples=["html", "pdf"]),
+):
+    fmt = (format or "").strip().lower()
+    if fmt not in {"html", "pdf"}:
+        raise HTTPException(400, "format must be 'html' or 'pdf'.")
+    info = storage.get(run_id)
+    if not info:
+        raise HTTPException(404, "Run not found.")
+    if info.get("status") in _ACTIVE:
+        raise HTTPException(409, "Cannot export report while the run is still in progress.")
+    if not (_run_dir(run_id) / "final.json").is_file():
+        raise HTTPException(409, "No parsed audit result (final.json) is available for this run.")
+    try:
+        path, media_type, filename = report_export.get_or_build_export(_run_dir(run_id), info, fmt)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return FileResponse(
+        str(path),
+        media_type=media_type,
+        filename=filename,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 # ── Startup / entry point ─────────────────────────────────────────

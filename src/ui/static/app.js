@@ -1,4 +1,5 @@
 import * as pdfjsLib from './vendor/pdfjs/pdf.min.mjs';
+import { createFindingPopover } from './finding_popover.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   './vendor/pdfjs/pdf.worker.min.mjs',
@@ -108,6 +109,35 @@ function fmtDateTime(epochSeconds) {
     day: '2-digit', month: 'short', year: 'numeric',
     hour: '2-digit', minute: '2-digit',
   });
+}
+
+function parseDownloadFilename(contentDisposition, fallback) {
+  const header = String(contentDisposition || '');
+  if (!header) return fallback;
+  const star = header.match(/filename\*\s*=\s*([^;]+)/i);
+  if (star) {
+    let value = star[1].trim().replace(/^"|"$/g, '');
+    const parts = value.split("'");
+    if (parts.length >= 3) value = parts.slice(2).join("'");
+    try {
+      const decoded = decodeURIComponent(value);
+      if (decoded) return decoded;
+    } catch (_) { /* fall back to raw value */ }
+    if (value) return value;
+  }
+  const plain = header.match(/filename\s*=\s*("([^"]*)"|([^;]+))/i);
+  if (plain) {
+    const value = (plain[2] ?? plain[3] ?? '').trim();
+    if (value) return value;
+  }
+  return fallback;
+}
+
+function clearExportError() {
+  const el = $('#export-error');
+  if (!el) return;
+  el.textContent = '';
+  el.classList.add('hidden');
 }
 
 function roleFromFile(file) {
@@ -595,7 +625,9 @@ function closeDrawer() {
 
 async function openRun(runId, findingIndex = null) {
   state.runId = runId;
+  clearExportError();
   closeDrawer();
+  livePopover.close(false);
 
   const resp = await fetch(`/api/runs/${runId}`);
   if (!resp.ok) { alert(await resp.text()); return; }
@@ -912,6 +944,149 @@ function sectionLabelForFinding(f) {
   return String(ev?.section || f?.subject || f?.kpi_id || '').trim();
 }
 
+function severityRank(sev) {
+  const value = String(sev ?? '').trim().toLowerCase();
+  if (value === 'error') return 0;
+  if (value === 'warning') return 1;
+  return 2;
+}
+
+function naturalCheckKey(check) {
+  const text = String(check ?? '—').trim() || '—';
+  return text
+    .split(/(\d+)/)
+    .filter((part) => part !== '')
+    .map((part) => (/^\d+$/.test(part)
+      ? `0${String(Number(part)).padStart(10, '0')}`
+      : `1${part.toUpperCase()}`))
+    .join('\u0000');
+}
+
+function canonicalFindingsMap() {
+  const ordered = [...state.findings].sort((a, b) => {
+    const sevDiff = severityRank(a.severity) - severityRank(b.severity);
+    if (sevDiff !== 0) return sevDiff;
+    const keyA = naturalCheckKey(a.check);
+    const keyB = naturalCheckKey(b.check);
+    if (keyA < keyB) return -1;
+    if (keyA > keyB) return 1;
+    return (Number(a._index) || 0) - (Number(b._index) || 0);
+  });
+
+  const byBadge = {};
+  const byFindingIndex = new Map();
+  let seq = 0;
+
+  for (const finding of ordered) {
+    seq += 1;
+    const rawSev = String(finding.severity ?? '').trim().toLowerCase();
+    const severity = rawSev === 'error' ? 'error' : rawSev === 'warning' ? 'warning' : 'info';
+    const badgeId = `#${String(seq).padStart(2, '0')}`;
+    const ev0 = (finding.evidence || [])[0] || {};
+    const section = String(
+      ev0.section || finding.subject || finding.kpi_id || '—',
+    ).trim() || '—';
+
+    const role = roleFromFile(ev0.file);
+    let page = null;
+    if (role && role !== 'proposal') {
+      const doc = docForRole(role);
+      if (doc) {
+        const loc = locationForRole(finding, role, null);
+        if (loc) {
+          const evLocs = Array.isArray(loc.evidence_locations) ? loc.evidence_locations : [];
+          const firstEvLoc = evLocs.find((evLoc) => evLoc && Number(evLoc.page) > 0);
+          if (firstEvLoc) {
+            page = Number(firstEvLoc.page);
+          } else if (Number(loc.page) > 0) {
+            page = Number(loc.page);
+          }
+        }
+      }
+    }
+
+    const actionA = String(finding.action || '').trim();
+    const actionB = String(finding.corrective_action || '').trim();
+    const action = actionA && actionB && actionA !== actionB
+      ? `${actionA}\n${actionB}`
+      : (actionA || actionB || '—');
+
+    const entry = {
+      badge_id: badgeId,
+      finding_index: finding._index,
+      seq,
+      check: String(finding.check || '—').trim() || '—',
+      severity,
+      severity_rank: severityRank(severity),
+      failed_reason: String(finding.message || '').trim() || '—',
+      expected: String(finding.expected || '').trim() || '—',
+      found: String(finding.found || '').trim() || '—',
+      action,
+      quote: String(finding.quote || finding.comparison_quote || '').trim(),
+      section,
+      page,
+    };
+    byBadge[badgeId] = entry;
+    byFindingIndex.set(finding._index, entry);
+  }
+
+  return { byBadge, byFindingIndex };
+}
+
+function syncHighlightSelection() {
+  const layer = $('#highlight-layer');
+  if (!layer) return;
+  const byFindingIndex = canonicalFindingsMap().byFindingIndex;
+  const selectedEntry = state.selected != null
+    ? byFindingIndex.get(state.selected)
+    : null;
+  const selectedBadge = selectedEntry ? selectedEntry.badge_id : null;
+  const hits = $$('.hl-hit', layer);
+  const peerBadges = new Set();
+
+  if (selectedBadge) {
+    for (const hit of hits) {
+      if ((hit.dataset.badge || '') !== selectedBadge) continue;
+      const raw = hit.getAttribute('data-overlaps') || '';
+      for (const part of raw.split(',')) {
+        const badge = part.trim();
+        if (badge && badge !== selectedBadge) peerBadges.add(badge);
+      }
+    }
+  }
+
+  for (const hit of hits) {
+    const badge = hit.dataset.badge || '';
+    hit.classList.toggle('is-selected', Boolean(selectedBadge) && badge === selectedBadge);
+    hit.classList.toggle(
+      'is-peer',
+      Boolean(selectedBadge) && badge !== selectedBadge && peerBadges.has(badge),
+    );
+  }
+}
+
+const livePopover = createFindingPopover({
+  dialog: $('#live-finding-dialog'),
+  triggerSelector: '#highlight-layer .hl-hit',
+  getFindingsMap: () => canonicalFindingsMap().byBadge,
+  onSelectFinding: (findingObj, isPinned) => {
+    if (!findingObj) return;
+    if (findingObj.finding_index !== state.selected) {
+      state.selected = findingObj.finding_index;
+      state.selectedEvidenceIdx = 0;
+      renderFindings();
+      const finding = findingByIndex(state.selected);
+      if (finding) {
+        const loc = state.activeDoc
+          ? locationForRole(finding, state.activeDoc.role, null)
+          : null;
+        renderDetail(finding, loc);
+      }
+    }
+    syncHighlightSelection();
+  },
+});
+
 function buildRuleGroups(findings) {
   const byDoc = new Map();
   for (const f of findings) {
@@ -1080,6 +1255,7 @@ async function ensurePrep(role, index = 1) {
     renderFindings();
     if (state.activeDoc && docKey(role, index) === docKey(state.activeDoc.role, state.activeDoc.index)) {
       buildThumbnails();
+      drawHighlights();
     }
     if (state.selected != null) {
       const current = findingByIndex(state.selected);
@@ -1434,6 +1610,7 @@ async function loadImages() {
 }
 
 function showImageEvidence() {
+  livePopover.close(false);
   state.activeView = 'images';
   $('#folio').classList.add('hidden');
   $('#document-view').classList.add('hidden');
@@ -1600,6 +1777,7 @@ function renderImages() {
 }
 
 async function openDocument(role, index = 1, targetPage = null) {
+  livePopover.close(false);
   const key = docKey(role, index);
   state.activeDoc = {role, index};
   showDocumentView();
@@ -1685,7 +1863,7 @@ async function goToPage(num) {
   await renderPage(num);
   const stage = $('#pdf-stage');
   if (!stage) return;
-  const firstHl = $('#highlight-layer .hl');
+  const firstHl = $('#highlight-layer .hl.is-selected') || $('#highlight-layer .hl');
   if (firstHl && state.highlight && state.highlight.page === state.page) {
     const stageRect = stage.getBoundingClientRect();
     const hlRect = firstHl.getBoundingClientRect();
@@ -1696,33 +1874,265 @@ async function goToPage(num) {
   }
 }
 
+function rectsOverlap(ra, rb) {
+  if (!Array.isArray(ra) || !Array.isArray(rb) || ra.length < 4 || rb.length < 4) return false;
+  const x0 = Number(ra[0]);
+  const y0 = Number(ra[1]);
+  const x1 = Number(ra[2]);
+  const y1 = Number(ra[3]);
+  const bx0 = Number(rb[0]);
+  const by0 = Number(rb[1]);
+  const bx1 = Number(rb[2]);
+  const by1 = Number(rb[3]);
+  if (![x0, y0, x1, y1, bx0, by0, bx1, by1].every(Number.isFinite)) return false;
+  return (
+    Math.min(x1, bx1) - Math.max(x0, bx0) > 0.002
+    && Math.min(y1, by1) - Math.max(y0, by0) > 0.002
+  );
+}
+
+function rectsArea(rects) {
+  if (!Array.isArray(rects) || !rects.length) return 0;
+  let x0 = Infinity;
+  let y0 = Infinity;
+  let x1 = -Infinity;
+  let y1 = -Infinity;
+  for (const rect of rects) {
+    if (!Array.isArray(rect) || rect.length < 4) continue;
+    const rx0 = Number(rect[0]);
+    const ry0 = Number(rect[1]);
+    const rx1 = Number(rect[2]);
+    const ry1 = Number(rect[3]);
+    if (![rx0, ry0, rx1, ry1].every(Number.isFinite)) continue;
+    if (rx0 < x0) x0 = rx0;
+    if (ry0 < y0) y0 = ry0;
+    if (rx1 > x1) x1 = rx1;
+    if (ry1 > y1) y1 = ry1;
+  }
+  if (
+    !Number.isFinite(x0) || !Number.isFinite(y0)
+    || !Number.isFinite(x1) || !Number.isFinite(y1)
+  ) {
+    return 0;
+  }
+  return Math.max(1e-6, (x1 - x0) * (y1 - y0));
+}
+
 function drawHighlights() {
   const layer = $('#highlight-layer');
+  if (!layer) return;
+  livePopover.close(false);
   layer.innerHTML = '';
-  const hl = state.highlight;
-  if (!hl || hl.page !== state.page) return;
 
-  function drawRect(rect, extra) {
-    const div = document.createElement('div');
-    div.className = 'hl' + (extra ? ` ${extra}` : '');
-    div.style.left = `${rect[0] * 100}%`;
-    div.style.top = `${rect[1] * 100}%`;
-    div.style.width = `${Math.max(0.2, (rect[2] - rect[0]) * 100)}%`;
-    div.style.height = `${Math.max(0.2, (rect[3] - rect[1]) * 100)}%`;
-    layer.appendChild(div);
+  const page = state.page;
+  const canonical = canonicalFindingsMap();
+  const byBadge = canonical.byBadge;
+  const byFindingIndex = canonical.byFindingIndex;
+  const occurrences = [];
+
+  const activeDoc = state.activeDoc;
+  if (activeDoc) {
+    const prep = state.preps[docKey(activeDoc.role, activeDoc.index || 1)] || null;
+    const prepFindings = Array.isArray(prep?.findings) ? prep.findings : [];
+    for (const loc of prepFindings) {
+      if (!loc || loc.finding_index == null) continue;
+      const entry = byFindingIndex.get(loc.finding_index);
+      if (!entry) continue;
+
+      let added = false;
+      const evLocs = Array.isArray(loc.evidence_locations) ? loc.evidence_locations : [];
+      for (const evLoc of evLocs) {
+        if (!evLoc || evLoc.page !== page) continue;
+        if (!Array.isArray(evLoc.rects) || !evLoc.rects.length) continue;
+        occurrences.push({
+          badge_id: entry.badge_id,
+          finding_index: loc.finding_index,
+          check: entry.check,
+          severity: entry.severity,
+          severity_rank: entry.severity_rank,
+          seq: entry.seq,
+          page,
+          section: String(evLoc.section || entry.section || loc.section || '—').trim() || '—',
+          rects: evLoc.rects,
+          value_rects: Array.isArray(evLoc.value_rects) ? evLoc.value_rects : [],
+          highlight_mode: loc.highlight_mode || 'line',
+          match_status: loc.match_status || 'exact',
+          matched_by: loc.matched_by || '',
+          matched_text: evLoc.matched_text || '',
+        });
+        added = true;
+      }
+
+      if (!added && loc.page === page && Array.isArray(loc.rects) && loc.rects.length) {
+        occurrences.push({
+          badge_id: entry.badge_id,
+          finding_index: loc.finding_index,
+          check: entry.check,
+          severity: entry.severity,
+          severity_rank: entry.severity_rank,
+          seq: entry.seq,
+          page,
+          section: String(loc.section || entry.section || '—').trim() || '—',
+          rects: loc.rects,
+          value_rects: Array.isArray(loc.value_rects) ? loc.value_rects : [],
+          highlight_mode: loc.highlight_mode || 'line',
+          match_status: loc.match_status || 'exact',
+          matched_by: loc.matched_by || '',
+          matched_text: loc.matched_text || '',
+        });
+      }
+    }
   }
 
-  const baseClass = [
-    hl.highlightMode || 'line',
-    hl.status === 'approximate' ? 'approx' : '',
-    hl.matchedBy === 'images' ? 'info' : '',
-  ].filter(Boolean).join(' ');
-  for (const rect of hl.rects || []) {
-    drawRect(rect, baseClass);
+  const highlight = state.highlight;
+  if (
+    !occurrences.length
+    && highlight
+    && highlight.page === page
+    && Array.isArray(highlight.rects)
+    && highlight.rects.length
+    && state.selected != null
+  ) {
+    const entry = byFindingIndex.get(state.selected);
+    if (entry) {
+      occurrences.push({
+        badge_id: entry.badge_id,
+        finding_index: state.selected,
+        check: entry.check,
+        severity: entry.severity,
+        severity_rank: entry.severity_rank,
+        seq: entry.seq,
+        page,
+        section: entry.section || '—',
+        rects: highlight.rects,
+        value_rects: Array.isArray(highlight.valueRects) ? highlight.valueRects : [],
+        highlight_mode: highlight.highlightMode || 'line',
+        match_status: highlight.matchStatus || '',
+        matched_by: highlight.matchedBy || '',
+        matched_text: '',
+      });
+    }
   }
-  for (const rect of hl.valueRects || []) {
-    drawRect(rect, 'value');
+
+  if (!occurrences.length) return;
+
+  const areaByOcc = new Map();
+  for (const occ of occurrences) {
+    areaByOcc.set(occ, rectsArea(occ.rects));
   }
+  const orderedOccs = [...occurrences].sort((a, b) => (
+    (areaByOcc.get(b) - areaByOcc.get(a))
+    || (b.severity_rank - a.severity_rank)
+    || (a.seq - b.seq)
+  ));
+  orderedOccs.forEach((occ, rank) => {
+    occ.z_index = 20 + rank;
+  });
+
+  for (const occ of occurrences) {
+    const badgeIds = new Set([occ.badge_id]);
+    for (const other of occurrences) {
+      if (other === occ) continue;
+      let overlaps = false;
+      for (const ra of occ.rects || []) {
+        if (overlaps) break;
+        for (const rb of other.rects || []) {
+          if (rectsOverlap(ra, rb)) {
+            overlaps = true;
+            break;
+          }
+        }
+      }
+      if (overlaps) badgeIds.add(other.badge_id);
+    }
+    occ.overlap_badge_ids = [...badgeIds].sort((a, b) => {
+      const fa = byBadge[a];
+      const fb = byBadge[b];
+      const rankA = fa ? fa.severity_rank : 9;
+      const rankB = fb ? fb.severity_rank : 9;
+      if (rankA !== rankB) return rankA - rankB;
+      const keyA = fa ? naturalCheckKey(fa.check) : '';
+      const keyB = fb ? naturalCheckKey(fb.check) : '';
+      if (keyA < keyB) return -1;
+      if (keyA > keyB) return 1;
+      return (fa ? fa.seq : 0) - (fb ? fb.seq : 0);
+    });
+  }
+
+  const hitLayer = document.createDocumentFragment();
+  for (const occ of occurrences) {
+    const badge = occ.badge_id;
+    const check = occ.check;
+    const sev = occ.severity;
+    const overlapStr = (occ.overlap_badge_ids || [badge]).join(',');
+    const modeToken = String(occ.highlight_mode || 'line')
+      .replace(/[^A-Za-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'line';
+
+    const rects = (occ.rects || []).filter((rect) => Array.isArray(rect) && rect.length >= 4);
+    rects.forEach((rect, ri) => {
+      const x0 = Number(rect[0]);
+      const y0 = Number(rect[1]);
+      const x1 = Number(rect[2]);
+      const y1 = Number(rect[3]);
+      if (![x0, y0, x1, y1].every(Number.isFinite)) return;
+
+      const hit = document.createElement('button');
+      hit.type = 'button';
+      const classes = ['hl', 'hl-hit', `sev-${sev}`, modeToken];
+      if (occ.match_status === 'approximate') classes.push('approx');
+      if (occ.matched_by === 'images') classes.push('info');
+      hit.className = classes.join(' ');
+      hit.setAttribute(
+        'style',
+        `left:${(x0 * 100).toFixed(4)}%;top:${(y0 * 100).toFixed(4)}%;`
+        + `width:${Math.max(0.2, (x1 - x0) * 100).toFixed(4)}%;`
+        + `height:${Math.max(0.2, (y1 - y0) * 100).toFixed(4)}%;`
+        + `z-index:${occ.z_index};`,
+      );
+      hit.dataset.badge = badge;
+      hit.dataset.findingIndex = String(occ.finding_index);
+      hit.dataset.page = String(occ.page);
+      hit.dataset.section = occ.section || '—';
+      hit.setAttribute('data-overlaps', overlapStr);
+      hit.setAttribute(
+        'aria-label',
+        `${badge} ${check} — ${sev} — page ${occ.page} — ${occ.section || '—'}`,
+      );
+      hit.setAttribute('aria-haspopup', 'dialog');
+      hit.setAttribute('aria-expanded', 'false');
+
+      if (ri === 0) {
+        const tag = document.createElement('span');
+        tag.className = `hl-tag${y0 < 0.025 ? ' tag-inside' : ''}`;
+        tag.setAttribute('aria-hidden', 'true');
+        tag.textContent = `${badge} ${check}`;
+        hit.appendChild(tag);
+      }
+      hitLayer.appendChild(hit);
+    });
+
+    for (const vrect of occ.value_rects || []) {
+      if (!Array.isArray(vrect) || vrect.length < 4) continue;
+      const vx0 = Number(vrect[0]);
+      const vy0 = Number(vrect[1]);
+      const vx1 = Number(vrect[2]);
+      const vy1 = Number(vrect[3]);
+      if (![vx0, vy0, vx1, vy1].every(Number.isFinite)) continue;
+      const div = document.createElement('div');
+      div.className = 'hl value';
+      div.setAttribute(
+        'style',
+        `left:${(vx0 * 100).toFixed(4)}%;top:${(vy0 * 100).toFixed(4)}%;`
+        + `width:${Math.max(0.2, (vx1 - vx0) * 100).toFixed(4)}%;`
+        + `height:${Math.max(0.2, (vy1 - vy0) * 100).toFixed(4)}%;pointer-events:none;`,
+      );
+      hitLayer.appendChild(div);
+    }
+  }
+
+  layer.appendChild(hitLayer);
+  syncHighlightSelection();
 }
 
 $('#prev-page').addEventListener('click', () => goToPage(state.page - 1));
@@ -1833,10 +2243,62 @@ function updateThumbCurrent() {
    Navigation / misc
    ══════════════════════════════════════════════════════════ */
 
+async function exportReport(format) {
+  if (!state.runId || !state.final) return;
+  const btn = format === 'html' ? $('#export-html-btn') : $('#export-pdf-btn');
+  if (!btn) return;
+  const originalLabel = btn.textContent;
+  clearExportError();
+  btn.disabled = true;
+  btn.setAttribute('aria-busy', 'true');
+  btn.textContent = format === 'html' ? 'Exporting HTML…' : 'Exporting PDF…';
+  try {
+    const resp = await fetch(
+      `/api/runs/${encodeURIComponent(state.runId)}/export?format=${encodeURIComponent(format)}`,
+    );
+    if (!resp.ok) {
+      const raw = await resp.text().catch(() => '');
+      let detail = raw.trim();
+      try {
+        const payload = JSON.parse(raw);
+        if (typeof payload?.detail === 'string') detail = payload.detail;
+        else if (payload?.detail != null) detail = JSON.stringify(payload.detail);
+      } catch (_) { /* keep raw text */ }
+      throw new Error(detail || `Export failed (${resp.status}).`);
+    }
+    const blob = await resp.blob();
+    const fallback = format === 'html' ? 'audit_report.html' : 'audit_report.pdf';
+    const filename = parseDownloadFilename(resp.headers.get('Content-Disposition'), fallback);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (err) {
+    const el = $('#export-error');
+    if (el) {
+      el.textContent = (err && err.message) || String(err) || 'Export failed.';
+      el.classList.remove('hidden');
+    }
+  } finally {
+    btn.disabled = false;
+    btn.removeAttribute('aria-busy');
+    btn.textContent = originalLabel;
+  }
+}
+
+$('#export-html-btn').addEventListener('click', () => exportReport('html'));
+$('#export-pdf-btn').addEventListener('click', () => exportReport('pdf'));
 $('#new-analysis').addEventListener('click', resetToUpload);
 
 function resetToUpload() {
+  livePopover.close(false);
   stopPolling();
+  clearExportError();
   state.runId = null;
   state.run = null;
   state.final = null;
@@ -1902,6 +2364,7 @@ $('#health-btn').addEventListener('click', async () => {
 });
 
 document.addEventListener('keydown', (ev) => {
+  if (ev.defaultPrevented) return;
   if ($('#result-view').classList.contains('hidden')) return;
   const tag = (ev.target.tagName || '').toLowerCase();
   if (['input', 'select', 'textarea'].includes(tag)) return;
